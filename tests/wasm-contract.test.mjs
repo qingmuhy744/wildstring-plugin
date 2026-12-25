@@ -12,7 +12,7 @@ import { WASI } from 'node:wasi';
 function loadPlugin(t, id, hosts) {
   const root = fileURLToPath(new URL(`../plugins/wasm/${id}/`, import.meta.url));
   const source = JSON.parse(readFileSync(join(root, 'manifest.json'), 'utf8'));
-  const zip = join(root, 'dist', `wildstring-${id}-${source.version}.zip`);
+  const zip = join(root, 'dist', `wildstring-${id}-api${source.api_version}-${source.version}.zip`);
   const entry = name => execFileSync('unzip', ['-p', zip, name], { maxBuffer: 32 << 20 });
   const manifest = JSON.parse(entry('manifest.json'));
   assert.deepEqual(manifest, source);
@@ -46,7 +46,7 @@ function loadPlugin(t, id, hosts) {
         assert.ok(step, 'unexpected extra request');
         assert.equal(`${request.method} ${url.host}${url.pathname}`, step.route);
         if (step.error) return step.error;
-        step.check?.(url, Buffer.from(request.body_base64, 'base64').toString());
+        step.check?.(url, Buffer.from(request.body_base64, 'base64').toString(), request.headers);
         const bytes = Buffer.from(JSON.stringify({
           status: step.status ?? 200,
           headers: { 'content-type': 'application/json' },
@@ -194,4 +194,99 @@ test('KuGou WASM v3 carries the selected song through metadata and lyric downloa
     },
   ]), { value: { format: 'lrc', original, translation: '', romanization: '' } });
   assert.deepEqual(call('lyrics', candidates[0], [{ route: lyrics, body: { candidates: [] } }]), { value: null });
+});
+
+test('QQ Music WASM v3 preserves batch slots, shares album lookups and reads web lyrics', t => {
+  const call = loadPlugin(t, 'qqmusic', ['u.y.qq.com']);
+  const route = 'POST u.y.qq.com/cgi-bin/musicu.fcg';
+  checkCommon(call, route);
+  const song = {
+    mid: 'fixtureA', title: '<b>合成</b>样本', singer: [{ singerName: '甲' }, { name: '乙' }],
+    album: { albumMid: 'album1', albumName: '测试专辑' }, interval: '123',
+  };
+  const { value: candidates } = call('search', '  合成样本  ', [{
+    route,
+    check(_, body, headers) {
+      assert.equal(headers.Cookie, 'fixture=synthetic');
+      const { req_0: request } = JSON.parse(body);
+      assert.equal(request.method, 'DoSearchForQQMusicDesktop');
+      assert.equal(request.param.query, '合成样本');
+      assert.equal(request.param.num_per_page, 3);
+    },
+    body: { code: 0, req_0: { code: 0, data: { body: { song: { list: [song] } } } } },
+  }]);
+  assert.deepEqual(candidates, [{
+    id: 'fixtureA', title: '合成样本', artists: ['甲', '乙'], album: '测试专辑',
+    duration_ms: 123000, release_id: 'album1', source_url: 'https://y.qq.com/n/ryqq/songDetail/fixtureA',
+  }]);
+
+  const batch = [...candidates, { id: 'missing' }, { id: '123' }];
+  const detail = {
+    route,
+    check(_, body) {
+      const { req_0: first, req_1: second, req_2: third } = JSON.parse(body);
+      assert.equal(first.method, 'get_song_detail_yqq');
+      assert.deepEqual(first.param, { song_mid: 'fixtureA' });
+      assert.deepEqual(second.param, { song_mid: 'missing' });
+      assert.deepEqual(third.param, { song_id: 123 });
+    },
+    body: {
+      code: 0,
+      req_0: { code: 0, data: { track_info: { ...song, index_cd: 1, index_album: '2' } } },
+      req_1: { code: 404 },
+      req_2: { code: 0, data: { track_info: { ...song, mid: 'fixtureB', title: '另一首样本' } } },
+    },
+  };
+  const { value: shallow } = call('metadata', { candidates: batch, include_release: false }, [detail]);
+  assert.deepEqual(shallow.map(item => item.id), ['fixtureA', '123']);
+  assert.equal(shallow[1].title, '另一首样本');
+  assert.equal(shallow[0].cover_url, null);
+  const { value: full } = call('metadata', { candidates: batch, include_release: true }, [
+    detail, {
+      route,
+      check(_, body) {
+        const { req_0: request, req_1: duplicate } = JSON.parse(body);
+        assert.equal(request.method, 'GetAlbumDetail');
+        assert.deepEqual(request.param, { albumMId: 'album1' });
+        assert.equal(duplicate, undefined);
+      },
+      body: { code: 0, req_0: { code: 0, data: {
+        basicInfo: { albumName: '完整版本', publishDate: '2025-02-03', genre: '测试流派' },
+        company: { name: '测试厂牌' },
+      } } },
+    },
+  ]);
+  assert.deepEqual(full[0].fields, {
+    title: '合成样本', artists: ['甲', '乙'], album: '完整版本', release_date: '2025-02-03',
+    genres: ['测试流派'], track_number: 2, disc_number: 1,
+  });
+  assert.equal(full[1].raw.album.company.name, '测试厂牌');
+  assert.equal(full[1].cover_url, 'https://y.gtimg.cn/music/photo_new/T002R500x500M000album1.jpg');
+  assert.deepEqual(call('metadata', { candidates: batch, include_release: false }, [{
+    route, body: { ...detail.body, req_1: { code: 2001 } },
+  }]), { error: 'source_plugin_rate_limited' });
+
+  const original = '[00:01.00]合成测试';
+  const translation = '[00:01.00]Synthetic test';
+  const romanization = '[00:01.00]he cheng ce shi';
+  const lyrics = data => call('lyrics', candidates[0], [{
+    route,
+    check(_, body) {
+      const { req_0: request } = JSON.parse(body);
+      assert.equal(request.method, 'GetPlayLyricInfo');
+      assert.equal(request.param.songMid, 'fixtureA');
+      assert.equal(request.param.trans, 1);
+      assert.equal(request.param.roma, 1);
+    },
+    body: { code: 0, req_0: { code: 0, data } },
+  }]);
+  assert.deepEqual(lyrics({
+    lyric: Buffer.from(original).toString('base64'), trans: translation, roma: romanization,
+  }), { value: { format: 'lrc', original, translation, romanization } });
+  const words = '[1000,1000]样(1000,500)本(1500,500)';
+  assert.deepEqual(lyrics({ lyric: words }), {
+    value: { format: 'qrc', original: words, translation: '', romanization: '' },
+  });
+  assert.deepEqual(lyrics({}), { value: null });
+  assert.deepEqual(lyrics({ lyric: 'deadbeef'.repeat(8) }), { value: null });
 });

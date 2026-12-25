@@ -1,0 +1,23 @@
+{
+  "id": "qqmusic",
+  "name": "QQ 音乐",
+  "version": "0.1.0",
+  "api_version": 3,
+  "runtime": "wasm",
+  "entrypoint": "plugin.wasm",
+  "upstream": "https://github.com/L-1124/QQMusicApi",
+  "license": "GPL-3.0-only",
+  "capabilities": ["metadata", "lyrics"],
+  "network": {
+    "allow_hosts": ["u.y.qq.com"]
+  },
+  "request_pacing": true,
+  "settings": [
+    {
+      "key": "cookie",
+      "label": "Cookie",
+      "type": "secret",
+      "required": false
+    }
+  ]
+}
