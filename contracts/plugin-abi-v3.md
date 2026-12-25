@@ -10,7 +10,7 @@ ZIP 根目录包含 `manifest.json` 和入口文件。
 {
   "id": "netease",
   "name": "网易云音乐",
-  "version": "3.0.0",
+  "version": "0.1.0",
   "api_version": 3,
   "runtime": "wasm",
   "entrypoint": "plugin.wasm",

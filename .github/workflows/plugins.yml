@@ -59,6 +59,6 @@ jobs:
               mkdir -p previous
               echo '[{"id":"netease","version":"3.0.0"},{"id":"kugou","version":"3.0.0"}]' >previous/manifest-index.json
             fi
-            jq -r --slurpfile old previous/manifest-index.json '.[] as $p | ([$old[0][] | select(.id==$p.id)][0].version) as $v | [ $p.id, ("v"+($p.api_version|tostring)), $p.version, (if $v == null then "新增" elif $v == $p.version then "未变" else "升级" end) ] | "| " + join(" | ") + " |"' manifest-index.json
+            jq -r --slurpfile old previous/manifest-index.json '.[] as $p | ([$old[0][] | select(.id==$p.id)][0].version) as $v | [ $p.id, ("v"+($p.api_version|tostring)), $p.version, (if $v == null then "新增" elif $v == $p.version then "未变" elif $v == "3.0.0" and $p.version == "0.1.0" then "统一起始版本" else "升级" end) ] | "| " + join(" | ") + " |"' manifest-index.json
           } > notes.md
           gh release create "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" --verify-tag --notes-file notes.md wildstring-*-api3-*.zip manifest-index.json SHA256SUMS
