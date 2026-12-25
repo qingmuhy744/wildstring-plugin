@@ -19,18 +19,15 @@ jobs:
       - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
           node-version-file: .nvmrc
-          cache: npm
-          cache-dependency-path: plugins/node-runtime/package-lock.json
-      - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
-        with:
-          version: "0.13.1"
-          enable-cache: true
       - run: rustup target add wasm32-wasip1
-      - run: make check build audit
+      - run: make check
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: source-plugins
-          path: artifacts/source-plugins/
+          path: |
+            artifacts/source-plugins/*-api3-*.zip
+            artifacts/source-plugins/manifest-index.json
+            artifacts/source-plugins/SHA256SUMS
           if-no-files-found: error
 
   release:
@@ -47,4 +44,21 @@ jobs:
       - name: Publish checked plugin archives
         env:
           GH_TOKEN: ${{ github.token }}
-        run: gh release create "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" --verify-tag --generate-notes wildstring-*.zip SHA256SUMS
+        run: |
+          set -euo pipefail
+          previous=$(gh release view --repo "$GITHUB_REPOSITORY" --json tagName --jq .tagName || true)
+          if [ -n "$previous" ]; then
+            gh release download "$previous" --repo "$GITHUB_REPOSITORY" --pattern manifest-index.json --dir previous || test "$previous" = "v0.1.0"
+          fi
+          {
+            echo '此批次适用于 Go 服务端的 WASM v3 接口。Python v2 用户请使用 [v0.1.0](https://github.com/qingmuhy744/wildstring-plugin/releases/tag/v0.1.0)。'
+            echo
+            echo '| 插件 | 接口 | 包版本 | 本次变化 |'
+            echo '| --- | --- | --- | --- |'
+            if [ ! -f previous/manifest-index.json ]; then
+              mkdir -p previous
+              echo '[{"id":"netease","version":"3.0.0"},{"id":"kugou","version":"3.0.0"}]' >previous/manifest-index.json
+            fi
+            jq -r --slurpfile old previous/manifest-index.json '.[] as $p | ([$old[0][] | select(.id==$p.id)][0].version) as $v | [ $p.id, ("v"+($p.api_version|tostring)), $p.version, (if $v == null then "新增" elif $v == $p.version then "未变" else "升级" end) ] | "| " + join(" | ") + " |"' manifest-index.json
+          } > notes.md
+          gh release create "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" --verify-tag --notes-file notes.md wildstring-*-api3-*.zip manifest-index.json SHA256SUMS

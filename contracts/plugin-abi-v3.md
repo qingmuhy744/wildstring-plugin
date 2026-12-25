@@ -48,7 +48,7 @@ ZIP 根目录包含 `manifest.json` 和入口文件。
 | `lyrics` | `search` 返回的单个候选 | `{ "format": "lrc" \| "yrc", "original", "translation", "romanization" }`，或 `null` |
 | `ping` | `null` | `"pong"` |
 
-上表字段与 Python v2 适配器（`plugins/community_adapters.py`）的返回结构一致。宿主只放行 `^source_plugin_[a-z_]+$` 和 `lyric_scan_paused` 两类错误码，其余一律归为 `source_plugin_worker_failed`。
+上表字段与 Python v2 适配器的返回结构一致。宿主只放行 `^source_plugin_[a-z_]+$` 和 `lyric_scan_paused` 两类错误码，其余一律归为 `source_plugin_worker_failed`。
 
 ## WASM 宿主导入
 

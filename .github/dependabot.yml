@@ -1,17 +1,10 @@
 version: 2
 updates:
-  - package-ecosystem: npm
-    directory: /plugins/node-runtime
-    schedule:
-      interval: weekly
-  - package-ecosystem: uv
-    directory: /
-    schedule:
-      interval: weekly
   - package-ecosystem: cargo
     directories:
       - /plugins/wasm/netease
       - /plugins/wasm/kugou
+      - /plugins/wasm/qqmusic
     schedule:
       interval: weekly
   - package-ecosystem: github-actions
