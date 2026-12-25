@@ -1,0 +1,23 @@
+{
+  "name": "wildstring-source-plugin-build",
+  "private": true,
+  "version": "1.0.0",
+  "engines": {
+    "node": ">=22.12"
+  },
+  "scripts": {
+    "test": "node --test tests/*.test.cjs"
+  },
+  "dependencies": {
+    "@wildstring/kugou-metadata": "file:vendor/kugou-metadata",
+    "@wildstring/native-rsa": "file:vendor/native-rsa",
+    "@wildstring/netease-metadata": "file:vendor/netease-metadata",
+    "@wildstring/no-pac": "file:vendor/no-pac"
+  },
+  "workspaces": [
+    "vendor/*"
+  ],
+  "devDependencies": {
+    "rolldown": "1.5.1"
+  }
+}
