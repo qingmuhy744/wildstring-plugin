@@ -7,7 +7,8 @@ build:
 	cd artifacts/source-plugins && sha256sum -c SHA256SUMS
 
 check: build
+	cargo test --locked --manifest-path sdk/Cargo.toml
 	@set -e; for manifest in $(MANIFESTS); do \
 		cargo test --locked --manifest-path "$$(dirname "$$manifest")/Cargo.toml"; \
 	done
-	node --test tests/wasm-contract.test.mjs
+	node --test tests/*.test.mjs

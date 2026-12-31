@@ -1,15 +1,22 @@
 {
   "id": "qqmusic",
   "name": "QQ 音乐",
-  "version": "0.1.0",
+  "version": "0.1.1",
   "api_version": 3,
   "runtime": "wasm",
   "entrypoint": "plugin.wasm",
   "upstream": "https://github.com/L-1124/QQMusicApi",
   "license": "GPL-3.0-only",
-  "capabilities": ["metadata", "lyrics"],
+  "capabilities": ["metadata", "lyrics", "qr_login"],
   "network": {
-    "allow_hosts": ["u.y.qq.com"]
+    "allow_hosts": [
+      "u.y.qq.com",
+      "ssl.ptlogin2.qq.com",
+      "ptlogin2.y.qq.com",
+      "ssl.ptlogin2.graph.qq.com",
+      "graph.qq.com",
+      "y.qq.com"
+    ]
   },
   "request_pacing": true,
   "settings": [

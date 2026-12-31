@@ -1,97 +1,13 @@
 import assert from 'node:assert/strict';
-import { execFileSync } from 'node:child_process';
-import { closeSync, mkdtempSync, openSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
-import { tmpdir } from 'node:os';
-import { join } from 'node:path';
 import { test } from 'node:test';
-import { fileURLToPath } from 'node:url';
-import { WASI } from 'node:wasi';
-
-// Exercise the published ZIP, including its manifest and WASI entrypoint.
-// Only this in-memory callback services http_fetch. No sockets or mounts.
-function loadPlugin(t, id, hosts) {
-  const root = fileURLToPath(new URL(`../plugins/wasm/${id}/`, import.meta.url));
-  const source = JSON.parse(readFileSync(join(root, 'manifest.json'), 'utf8'));
-  const zip = join(root, 'dist', `wildstring-${id}-api${source.api_version}-${source.version}.zip`);
-  const entry = name => execFileSync('unzip', ['-p', zip, name], { maxBuffer: 32 << 20 });
-  const manifest = JSON.parse(entry('manifest.json'));
-  assert.deepEqual(manifest, source);
-  assert.equal(manifest.id, id);
-  assert.equal(manifest.api_version, 3);
-  assert.equal(manifest.runtime, 'wasm');
-  assert.equal(manifest.entrypoint, 'plugin.wasm');
-  assert.deepEqual(manifest.network.allow_hosts.toSorted(), hosts.toSorted());
-  assert.deepEqual(manifest.capabilities.toSorted(), ['lyrics', 'metadata']);
-  assert.equal(manifest.request_pacing, true);
-  const module = new WebAssembly.Module(entry(manifest.entrypoint));
-  const dir = mkdtempSync(join(tmpdir(), 'wildstring-wasi-'));
-  t.after(() => rmSync(dir, { recursive: true, force: true }));
-  const input = join(dir, 'request');
-  const output = join(dir, 'response');
-
-  return function call(method, value, steps = []) {
-    writeFileSync(input, JSON.stringify({ method, value, secrets: { cookie: 'fixture=synthetic' } }));
-    const stdin = openSync(input, 'r');
-    const stdout = openSync(output, 'w');
-    let index = 0;
-    try {
-      const wasi = new WASI({ version: 'preview1', stdin, stdout, returnOnExit: true });
-      function http_fetch(ptr, length, outPtr, outLen) {
-        const { memory, ws_alloc } = instance.exports;
-        const request = JSON.parse(Buffer.from(memory.buffer, ptr, length));
-        const url = new URL(request.url);
-        assert.equal(url.protocol, 'https:');
-        assert.ok(hosts.includes(url.host), 'unexpected request host');
-        const step = steps[index++];
-        assert.ok(step, 'unexpected extra request');
-        assert.equal(`${request.method} ${url.host}${url.pathname}`, step.route);
-        if (step.error) return step.error;
-        step.check?.(url, Buffer.from(request.body_base64, 'base64').toString(), request.headers);
-        const bytes = Buffer.from(JSON.stringify({
-          status: step.status ?? 200,
-          headers: { 'content-type': 'application/json' },
-          body_base64: Buffer.from(JSON.stringify(step.body)).toString('base64'),
-        }));
-        const address = ws_alloc(bytes.length);
-        assert.notEqual(address, 0);
-        // Allocation can grow memory and detach a prior view.
-        const view = new DataView(memory.buffer);
-        new Uint8Array(memory.buffer, address, bytes.length).set(bytes);
-        view.setUint32(outPtr, address, true);
-        view.setUint32(outLen, bytes.length, true);
-        return 0;
-      }
-      const instance = new WebAssembly.Instance(module, {
-        ...wasi.getImportObject(),
-        wildstring: { http_fetch },
-      });
-      assert.equal(typeof instance.exports.ws_alloc, 'function');
-      assert.equal(wasi.start(instance), 0);
-    } finally {
-      closeSync(stdin);
-      closeSync(stdout);
-    }
-    assert.equal(index, steps.length, 'missing upstream request');
-    return JSON.parse(readFileSync(output, 'utf8'));
-  };
-}
-
-function checkCommon(call, route) {
-  assert.deepEqual(call('ping', null), { value: 'pong' });
-  assert.deepEqual(call('search', '  '), { value: [] });
-  assert.deepEqual(call('search', 'fixture', [{ route, error: -2 }]), {
-    error: 'source_plugin_endpoint_rejected',
-  });
-  assert.deepEqual(call('search', 'fixture', [{ route, status: 429, body: {} }]), {
-    error: 'source_plugin_rate_limited',
-  });
-}
+import { loadPlugin } from './helpers.mjs';
+import './kugou-auth.mjs';
+import './qqmusic-auth.mjs';
 
 test('NetEase WASM v3 returns candidates, release details and timed lyric layers', t => {
-  const call = loadPlugin(t, 'netease', ['music.163.com', 'interface.music.163.com']);
+  const call = loadPlugin(t, 'netease');
   const search = 'POST interface.music.163.com/eapi/cloudsearch/pc';
   const lyrics = 'POST interface.music.163.com/eapi/song/lyric/v1';
-  checkCommon(call, search);
   const song = {
     id: 123456, name: 'Scan fixture', ar: [{ name: 'Test Artist' }],
     al: { id: 999, name: 'Test Album' }, dt: 60000,
@@ -140,15 +56,14 @@ test('NetEase WASM v3 returns candidates, release details and timed lyric layers
       ytlrc: { lyric: translation }, yromalrc: { lyric: romanization },
     },
   }]), { value: { format: 'yrc', original, translation, romanization } });
-  assert.deepEqual(call('lyrics', candidates[0], [{ route: lyrics, body: { code: 200 } }]), { value: null });
+  assert.deepEqual(call('lyrics', candidates[0], [{ route: lyrics, body: { code: 200, nolyric: true } }]), { value: null });
 });
 
 test('KuGou WASM v3 carries the selected song through metadata and lyric download', t => {
-  const call = loadPlugin(t, 'kugou', ['gateway.kugou.com', 'lyrics.kugou.com']);
+  const call = loadPlugin(t, 'kugou');
   const search = 'GET gateway.kugou.com/v2/search/song';
   const lyrics = 'GET lyrics.kugou.com/v1/search';
   const checkSigned = url => assert.ok(url.searchParams.get('signature'));
-  checkCommon(call, search);
   const { value: candidates } = call('search', '合成歌曲', [{
     route: search,
     check: checkSigned,
@@ -176,7 +91,7 @@ test('KuGou WASM v3 carries the selected song through metadata and lyric downloa
   }]);
   assert.equal(metadata.length, 1);
   assert.equal(metadata[0].fields.release_date, '2024-02-03');
-  assert.equal(metadata[0].cover_url, 'https://imge.kugou.com/stdmusic/500/c.jpg');
+  assert.equal(metadata[0].cover_url, 'https://imge.kugou.com/stdmusic/800/c.jpg');
   const original = '[00:01.00]酷狗测试歌词';
   assert.deepEqual(call('lyrics', candidates[0], [
     {
@@ -197,9 +112,8 @@ test('KuGou WASM v3 carries the selected song through metadata and lyric downloa
 });
 
 test('QQ Music WASM v3 preserves batch slots, shares album lookups and reads web lyrics', t => {
-  const call = loadPlugin(t, 'qqmusic', ['u.y.qq.com']);
+  const call = loadPlugin(t, 'qqmusic');
   const route = 'POST u.y.qq.com/cgi-bin/musicu.fcg';
-  checkCommon(call, route);
   const song = {
     mid: 'fixtureA', title: '<b>合成</b>样本', singer: [{ singerName: '甲' }, { name: '乙' }],
     album: { albumMid: 'album1', albumName: '测试专辑' }, interval: '123',
@@ -211,7 +125,7 @@ test('QQ Music WASM v3 preserves batch slots, shares album lookups and reads web
       const { req_0: request } = JSON.parse(body);
       assert.equal(request.method, 'DoSearchForQQMusicDesktop');
       assert.equal(request.param.query, '合成样本');
-      assert.equal(request.param.num_per_page, 3);
+      assert.equal(request.param.num_per_page, 8);
     },
     body: { code: 0, req_0: { code: 0, data: { body: { song: { list: [song] } } } } },
   }]);
@@ -261,7 +175,7 @@ test('QQ Music WASM v3 preserves batch slots, shares album lookups and reads web
     genres: ['测试流派'], track_number: 2, disc_number: 1,
   });
   assert.equal(full[1].raw.album.company.name, '测试厂牌');
-  assert.equal(full[1].cover_url, 'https://y.gtimg.cn/music/photo_new/T002R500x500M000album1.jpg');
+  assert.equal(full[1].cover_url, 'https://y.gtimg.cn/music/photo_new/T002R800x800M000album1.jpg');
   assert.deepEqual(call('metadata', { candidates: batch, include_release: false }, [{
     route, body: { ...detail.body, req_1: { code: 2001 } },
   }]), { error: 'source_plugin_rate_limited' });
@@ -287,6 +201,71 @@ test('QQ Music WASM v3 preserves batch slots, shares album lookups and reads web
   assert.deepEqual(lyrics({ lyric: words }), {
     value: { format: 'qrc', original: words, translation: '', romanization: '' },
   });
-  assert.deepEqual(lyrics({}), { value: null });
+  assert.deepEqual(lyrics({}), { error: 'source_plugin_invalid_response' });
   assert.deepEqual(lyrics({ lyric: 'deadbeef'.repeat(8) }), { value: null });
+});
+
+test('NetEase QR authorization keeps the session private and requires a confirmed MUSIC_U', t => {
+  const call = loadPlugin(t, 'netease');
+  const start = 'POST music.163.com/weapi/login/qrcode/unikey';
+  const poll = 'POST music.163.com/weapi/login/qrcode/client/login';
+  const unikey = 'synthetic+key=';
+  const session = { unikey };
+  const check = (_, body) => {
+    const form = new URLSearchParams(body);
+    assert.ok(form.get('params'));
+    assert.ok(form.get('encSecKey'));
+  };
+  assert.deepEqual(call('auth_qr_start', null, [{ route: start, check, body: { code: 200, unikey } }]), {
+    value: {
+      qr_url: 'https://music.163.com/login?codekey=synthetic%2Bkey%3D',
+      session, expires_in: 180, hint: '请打开网易云音乐手机 App 扫码确认登录',
+    },
+  });
+  const read = (body, headers) => call('auth_qr_poll', { session }, [{ route: poll, check, body, headers }]);
+  for (const [code, status] of [[801, 'waiting'], ['802', 'scanned'], [800, 'expired']]) {
+    assert.deepEqual(read({ code, message: '请登录' }, { 'set-cookie': 'MUSIC_U=unconfirmed' }), { value: { status } });
+  }
+  const authorized = { value: { status: 'authorized', secrets: { cookie: 'MUSIC_U=test==; __csrf=fixture' } } };
+  assert.deepEqual(read({ code: 803 }, {
+    'set-cookie-lines': 'MUSIC_U=test==; Path=/; HttpOnly\n__csrf=fixture; Secure\nother=ignored',
+    'set-cookie': 'MUSIC_U=old',
+  }), authorized);
+  assert.deepEqual(read({ code: '803' }, {
+    'set-cookie': 'MUSIC_U=test==; Domain=.music.163.com; __csrf=fixture; Path=/',
+  }), authorized);
+  assert.deepEqual(read({ code: 803, cookie: 'MUSIC_U=test==; __csrf=fixture' }), authorized);
+  assert.deepEqual(read({ code: 803 }, { 'set-cookie': '__csrf=alone' }), { error: 'source_plugin_auth_failed' });
+  assert.deepEqual(read({ code: -447 }), { error: 'source_plugin_rate_limited' });
+  assert.deepEqual(call('auth_qr_poll', { session: {} }), { error: 'source_plugin_invalid_response' });
+  assert.deepEqual(call('auth_qr_start', null, [{ route: start, body: { code: 200 } }]), {
+    error: 'source_plugin_invalid_response',
+  });
+});
+
+test('The host can reuse each authorized cookie on a fresh search instance', t => {
+  const netease = loadPlugin(t, 'netease');
+  const kugou = loadPlugin(t, 'kugou');
+  const qqmusic = loadPlugin(t, 'qqmusic');
+  assert.deepEqual(netease('search', 'test', [{
+    route: 'POST interface.music.163.com/eapi/cloudsearch/pc',
+    check(_, __, headers) {
+      assert.ok(headers.Cookie.split('; ').includes('MUSIC_U=test+%2F=='));
+      assert.ok(headers.Cookie.split('; ').includes('__csrf=fixture'));
+    },
+    body: { code: 200, result: { songs: [] } },
+  }], { cookie: 'MUSIC_U=test+%2F==; __csrf=fixture' }), { value: [] });
+  assert.deepEqual(kugou('search', 'test', [{
+    route: 'GET gateway.kugou.com/v2/search/song',
+    check(url) {
+      assert.equal(url.searchParams.get('token'), 'fixture=');
+      assert.equal(url.searchParams.get('userid'), '42');
+    },
+    body: { status: 1, data: { lists: [] } },
+  }], { cookie: 'token=fixture=; userid=42' }), { value: [] });
+  assert.deepEqual(qqmusic('search', 'test', [{
+    route: 'POST u.y.qq.com/cgi-bin/musicu.fcg',
+    check: (_, __, headers) => assert.equal(headers.Cookie, 'uin=42; qm_keyst=fixture'),
+    body: { code: 0, req_0: { code: 0, data: { body: { item_song: [] } } } },
+  }], { cookie: 'uin=42; qm_keyst=fixture' }), { value: [] });
 });

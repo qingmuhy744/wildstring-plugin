@@ -1,75 +1,25 @@
-use std::collections::{HashMap, HashSet};
+use std::collections::BTreeMap;
 
-use serde_json::{json, Map, Value};
+use serde_json::{json, map::Entry, Map, Value};
 
-use crate::crypto::{eapi_encode, form_urlencode, weapi_encode};
+use crate::crypto::{eapi_encode, weapi_encode};
+use crate::sdk::{
+    check_business, clean, cookie_value, form_urlencode, https_cover, lyric, parse_cookies,
+    positive, response, value_as_i64, FetchFn, HttpReply, AUTH, INVALID, SEARCH_LIMIT,
+};
 
 const WEAPI_DOMAIN: &str = "https://music.163.com";
 const EAPI_DOMAIN: &str = "https://interface.music.163.com";
 const WEAPI_UA: &str = "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36 Edg/124.0.0.0";
 const EAPI_UA: &str = "NeteaseMusic 9.0.90/5038 (iPhone; iOS 16.2; zh_CN)";
 
-pub type FetchFn = fn(&str, &str, HashMap<String, String>, &[u8]) -> Result<HttpReply, String>;
-
-pub struct HttpReply {
-    pub status: u16,
-    pub body: Vec<u8>,
-}
-
-fn clean(value: Option<&Value>) -> String {
-    let raw = match value {
-        Some(Value::String(s)) => s.as_str(),
-        Some(Value::Number(n)) => return n.to_string(),
-        _ => return String::new(),
-    };
-    let mut out = String::with_capacity(raw.len());
-    let mut in_tag = false;
-    for ch in raw.chars() {
-        match ch {
-            '<' => in_tag = true,
-            '>' if in_tag => in_tag = false,
-            _ if !in_tag => out.push(ch),
-            _ => {}
-        }
-    }
-    out.trim().chars().take(1000).collect()
-}
-
-fn positive_int(value: Option<&Value>) -> Option<i64> {
-    let n = match value {
-        Some(Value::Number(num)) => num.as_i64(),
-        Some(Value::String(s)) => s.trim().parse::<i64>().ok(),
-        _ => None,
-    }?;
-    if n > 0 && n <= 99999 {
-        Some(n)
-    } else {
-        None
-    }
-}
-
-fn value_as_i64(value: Option<&Value>) -> Option<i64> {
-    match value {
-        Some(Value::Number(num)) => num.as_i64().or_else(|| num.as_f64().map(|f| f as i64)),
-        Some(Value::String(s)) => s.trim().parse::<i64>().ok(),
-        _ => None,
-    }
-}
-
-fn value_as_id(value: Option<&Value>) -> String {
-    match value {
-        Some(Value::String(s)) => s.trim().to_string(),
-        Some(Value::Number(n)) => n.to_string(),
-        _ => String::new(),
-    }
-}
-
-/// Howard Hinnant's civil-from-days conversion: Unix timestamp (ms) -> UTC YYYY-MM-DD.
-fn format_utc_date(ms: i64) -> Option<String> {
+// NetEase release timestamps use midnight in China (16:00 UTC the previous day).
+// Convert the local day to a civil date using Howard Hinnant's algorithm.
+fn release_date(ms: i64) -> Option<String> {
     if ms <= 0 {
         return None;
     }
-    let days = ms.div_euclid(86_400_000);
+    let days = ms.checked_add(8 * 3_600_000)?.div_euclid(86_400_000);
     let z = days + 719_468;
     let era = z.div_euclid(146_097);
     let doe = z.rem_euclid(146_097);
@@ -80,23 +30,10 @@ fn format_utc_date(ms: i64) -> Option<String> {
     let d = doy - (153 * mp + 2) / 5 + 1;
     let m = if mp < 10 { mp + 3 } else { mp - 9 };
     let year = if m <= 2 { y + 1 } else { y };
-    Some(format!("{year:04}-{m:02}-{d:02}"))
+    (year <= 9999).then(|| format!("{year:04}-{m:02}-{d:02}"))
 }
 
-fn parse_cookies(raw: &str) -> HashMap<String, String> {
-    let mut map = HashMap::new();
-    for part in raw.split(';') {
-        if let Some((k, v)) = part.split_once('=') {
-            let key = k.trim();
-            if !key.is_empty() {
-                map.insert(key.to_string(), v.trim().to_string());
-            }
-        }
-    }
-    map
-}
-
-fn cookie_header(cookies: &HashMap<String, String>) -> String {
+fn cookie_header(cookies: &BTreeMap<String, String>) -> String {
     let mut merged: Vec<(&str, &str)> = Vec::with_capacity(cookies.len() + 6);
     for (k, v) in cookies {
         merged.push((k.as_str(), v.as_str()));
@@ -114,12 +51,13 @@ fn cookie_header(cookies: &HashMap<String, String>) -> String {
     }
     merged
         .into_iter()
-        .map(|(k, v)| format!("{}={}", form_urlencode(k), form_urlencode(v)))
+        // Set-Cookie values are already in their wire representation.
+        .map(|(k, v)| format!("{k}={v}"))
         .collect::<Vec<_>>()
         .join("; ")
 }
 
-fn eapi_header_value(cookies: &HashMap<String, String>) -> Value {
+fn eapi_header_value(cookies: &BTreeMap<String, String>) -> Value {
     let mut obj = Map::new();
     obj.insert("osver".into(), json!("16.2"));
     obj.insert(
@@ -172,49 +110,25 @@ fn eapi_header_value(cookies: &HashMap<String, String>) -> Value {
 }
 
 fn check_netease_response(reply: HttpReply) -> Result<Value, String> {
-    if reply.status == 429 {
-        return Err("source_plugin_rate_limited".into());
-    }
-    let body: Value =
-        serde_json::from_slice(&reply.body).map_err(|_| "source_plugin_invalid_response".to_string())?;
-    if !body.is_object() {
-        return Err("source_plugin_invalid_response".into());
-    }
-    if let Some(code) = value_as_i64(body.get("code")) {
-        if code == 429 || code == -460 || code == -462 {
-            return Err("source_plugin_rate_limited".into());
-        }
-        if code != 0 && code != 200 {
-            return Err("source_plugin_auth_or_rejected".into());
-        }
-    }
-    if let Some(err_code) = value_as_i64(body.get("error_code")) {
-        if err_code != 0 {
-            return Err("source_plugin_auth_or_rejected".into());
-        }
-    }
-    if reply.status >= 400 {
-        return Err("source_plugin_auth_or_rejected".into());
-    }
+    let body = response(reply)?;
+    check_business(&body, &[("code", &[0, 200]), ("error_code", &[0])])?;
     Ok(body)
 }
 
-fn call_weapi(
+fn post_weapi(
     fetch: FetchFn,
     api_path: &str,
-    mut payload: Map<String, Value>,
+    mut payload: Value,
     cookie_raw: &str,
-) -> Result<Value, String> {
+) -> Result<HttpReply, String> {
     let cookies = parse_cookies(cookie_raw);
-    let csrf = cookies.get("__csrf").cloned().unwrap_or_default();
-    payload.insert("csrf_token".into(), json!(csrf));
-    payload.insert("e_r".into(), json!(false));
-    let json_body =
-        serde_json::to_string(&Value::Object(payload)).map_err(|_| "source_plugin_worker_failed".to_string())?;
+    payload["csrf_token"] = json!(cookies.get("__csrf").map(String::as_str).unwrap_or(""));
+    payload["e_r"] = json!(false);
+    let json_body = payload.to_string();
     let body = weapi_encode(&json_body, &format!("{api_path}:{json_body}"));
     let rel = api_path.strip_prefix("/api/").unwrap_or(api_path);
     let url = format!("{WEAPI_DOMAIN}/weapi/{rel}");
-    let mut headers = HashMap::new();
+    let mut headers = BTreeMap::new();
     headers.insert(
         "Content-Type".into(),
         "application/x-www-form-urlencoded".into(),
@@ -222,7 +136,7 @@ fn call_weapi(
     headers.insert("Referer".into(), WEAPI_DOMAIN.into());
     headers.insert("User-Agent".into(), WEAPI_UA.into());
     headers.insert("Cookie".into(), cookie_header(&cookies));
-    check_netease_response(fetch("POST", &url, headers, body.as_bytes())?)
+    fetch("POST", &url, headers, body.as_bytes(), false)
 }
 
 fn call_eapi(
@@ -234,257 +148,347 @@ fn call_eapi(
     let cookies = parse_cookies(cookie_raw);
     payload.insert("e_r".into(), json!(false));
     payload.insert("header".into(), eapi_header_value(&cookies));
-    let json_body =
-        serde_json::to_string(&Value::Object(payload)).map_err(|_| "source_plugin_worker_failed".to_string())?;
+    let json_body = serde_json::to_string(&Value::Object(payload))
+        .map_err(|_| "source_plugin_worker_failed".to_string())?;
     let body = eapi_encode(api_path, &json_body);
     let rel = api_path.strip_prefix("/api/").unwrap_or(api_path);
     let url = format!("{EAPI_DOMAIN}/eapi/{rel}");
-    let mut headers = HashMap::new();
+    let mut headers = BTreeMap::new();
     headers.insert(
         "Content-Type".into(),
         "application/x-www-form-urlencoded".into(),
     );
     headers.insert("User-Agent".into(), EAPI_UA.into());
     headers.insert("Cookie".into(), cookie_header(&cookies));
-    check_netease_response(fetch("POST", &url, headers, body.as_bytes())?)
+    check_netease_response(fetch("POST", &url, headers, body.as_bytes(), false)?)
 }
 
-fn song_artists(song: &Value) -> Vec<String> {
-    let arr = song
-        .get("ar")
-        .or_else(|| song.get("artists"))
-        .and_then(Value::as_array);
-    match arr {
-        Some(items) => items.iter().map(|a| clean(a.get("name"))).collect(),
-        None => Vec::new(),
+fn unikey(value: &Value) -> Result<&str, &'static str> {
+    value["unikey"]
+        .as_str()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .ok_or(INVALID)
+}
+
+pub fn auth_qr_start(fetch: FetchFn, _value: &Value) -> Result<Value, String> {
+    let data = post_weapi(fetch, "/api/login/qrcode/unikey", json!({"type": 1}), "")
+        .and_then(check_netease_response)?;
+    let key = unikey(&data).or_else(|_| unikey(&data["data"]))?;
+    Ok(json!({
+        "qr_url": format!("{WEAPI_DOMAIN}/login?codekey={}", form_urlencode(key)),
+        "session": {"unikey": key},
+        "expires_in": 180,
+        "hint": "请打开网易云音乐手机 App 扫码确认登录",
+    }))
+}
+
+pub fn auth_qr_poll(fetch: FetchFn, value: &Value) -> Result<Value, String> {
+    let key = unikey(&value["session"])?;
+    let reply = post_weapi(
+        fetch,
+        "/api/login/qrcode/client/login",
+        json!({"type": 1, "key": key}),
+        "",
+    )?;
+    qr_status(reply)
+}
+
+fn qr_status(reply: HttpReply) -> Result<Value, String> {
+    let header_cookies = reply.cookies();
+    let data = response(reply)?;
+    // QR status messages can legitimately ask the user to sign in.
+    match value_as_i64(data.get("code")) {
+        Some(800) => Ok(json!({"status": "expired"})),
+        Some(801) => Ok(json!({"status": "waiting"})),
+        Some(802) => Ok(json!({"status": "scanned"})),
+        Some(803) => {
+            let mut cookies = parse_cookies(data["cookie"].as_str().unwrap_or_default());
+            cookies.extend(header_cookies);
+            let mut fields = Vec::new();
+            for key in ["MUSIC_U", "__csrf", "NMTID"] {
+                match cookies.get(key).filter(|v| cookie_value(v)) {
+                    Some(v) => fields.push(format!("{key}={v}")),
+                    None if key == "MUSIC_U" => return Err(AUTH.into()),
+                    None => {}
+                }
+            }
+            Ok(json!({"status": "authorized", "secrets": {"cookie": fields.join("; ")}}))
+        }
+        _ => {
+            check_business(&data, &[("code", &[0, 200]), ("error_code", &[0])])?;
+            Err(INVALID.into())
+        }
     }
 }
 
-fn song_album(song: &Value) -> Option<&Value> {
-    song.get("al").or_else(|| song.get("album"))
+fn numeric_id(record: &Value) -> Option<i64> {
+    value_as_i64(record.get("id")).filter(|&id| id > 0)
 }
 
-fn song_duration_ms(song: &Value) -> Value {
-    match value_as_i64(song.get("dt").or_else(|| song.get("duration"))) {
-        Some(d) if d > 0 => json!(d),
-        _ => Value::Null,
+fn name(record: &Value) -> String {
+    clean(record["name"].as_str().unwrap_or_default())
+}
+
+fn title_and_artists(song: &Value) -> Result<(String, Vec<String>), String> {
+    let title = name(song);
+    if title.is_empty() {
+        return Err(INVALID.into());
     }
+    let mut names = Vec::new();
+    for key in ["ar", "artists"] {
+        if let Some(artists) = song[key].as_array() {
+            for artist in artists {
+                let artist = name(artist);
+                if !artist.is_empty() && !names.contains(&artist) {
+                    names.push(artist);
+                }
+            }
+            if !names.is_empty() {
+                break;
+            }
+        }
+    }
+    Ok((title, names))
+}
+
+fn song_album(song: &Value) -> &Value {
+    if song["al"]
+        .as_object()
+        .is_some_and(|album| !album.is_empty())
+    {
+        &song["al"]
+    } else {
+        &song["album"]
+    }
+}
+
+fn duration_ms(song: &Value) -> Option<i64> {
+    ["dt", "duration"]
+        .into_iter()
+        .find_map(|key| value_as_i64(song.get(key)).filter(|&ms| ms > 0))
+}
+
+fn cover(album: &Value) -> Option<String> {
+    let url = https_cover(album["picUrl"].as_str()?)?;
+    let Some((base, query)) = url.split_once('?') else {
+        return Some(url);
+    };
+    // Keep unrelated parameters, including any opaque access tokens.
+    let query = query
+        .split('&')
+        .filter(|part| {
+            !matches!(
+                part.split('=').next(),
+                Some("param" | "thumbnail" | "imageView" | "quality")
+            )
+        })
+        .collect::<Vec<_>>()
+        .join("&");
+    Some(if query.is_empty() {
+        base.to_owned()
+    } else {
+        format!("{base}?{query}")
+    })
 }
 
 pub fn handle_search(fetch: FetchFn, value: &Value, cookie: &str) -> Result<Value, String> {
-    let query = value.as_str().unwrap_or("").trim();
+    let query = value.as_str().ok_or(INVALID)?.trim();
     if query.is_empty() {
         return Ok(json!([]));
     }
     let mut payload = Map::new();
     payload.insert("s".into(), json!(query));
     payload.insert("type".into(), json!(1));
-    payload.insert("limit".into(), json!(3));
+    payload.insert("limit".into(), json!(SEARCH_LIMIT));
     payload.insert("offset".into(), json!(0));
     payload.insert("total".into(), json!(true));
     let data = call_eapi(fetch, "/api/cloudsearch/pc", payload, cookie)?;
-    let songs = data
-        .get("result")
-        .and_then(|r| r.get("songs"))
-        .and_then(Value::as_array)
-        .map(|s| s.as_slice())
-        .unwrap_or(&[]);
+    let result = &data["result"];
+    if result["songs"].is_null() && value_as_i64(result.get("songCount")) == Some(0) {
+        return Ok(json!([]));
+    }
+    let songs = result["songs"].as_array().ok_or(INVALID)?;
     let mut out = Vec::new();
-    for song in songs.iter().take(3) {
-        let id = value_as_id(song.get("id"));
-        if id.is_empty() {
-            continue;
-        }
+    for song in songs.iter().take(SEARCH_LIMIT) {
+        let id = numeric_id(song).ok_or(INVALID)?;
+        let (title, artists) = title_and_artists(song)?;
         let album = song_album(song);
-        let release_id = album.map(|a| value_as_id(a.get("id"))).unwrap_or_default();
         out.push(json!({
-            "id": id,
-            "title": clean(song.get("name")),
-            "artists": song_artists(song),
-            "album": clean(album.and_then(|a| a.get("name"))),
-            "duration_ms": song_duration_ms(song),
-            "release_id": release_id,
-            "source_url": format!("https://music.163.com/song?id={id}"),
+            "id": id.to_string(),
+            "title": title,
+            "artists": artists,
+            "album": name(album),
+            "duration_ms": duration_ms(song),
+            "release_id": numeric_id(album).map(|id| id.to_string()).unwrap_or_default(),
+            "source_url": format!("{WEAPI_DOMAIN}/song?id={id}"),
         }));
     }
     Ok(Value::Array(out))
 }
 
 pub fn handle_metadata(fetch: FetchFn, value: &Value, cookie: &str) -> Result<Value, String> {
-    let candidates_arr = value
-        .get("candidates")
-        .and_then(Value::as_array)
-        .ok_or_else(|| "source_plugin_invalid_response".to_string())?;
-    let include_release = value
-        .get("include_release")
-        .and_then(Value::as_bool)
-        .unwrap_or(false);
-    let mut candidates: HashMap<String, Value> = HashMap::new();
-    let mut id_objs = Vec::new();
-    for item in candidates_arr.iter().take(16) {
-        let id = value_as_id(item.get("id"));
-        if !id.is_empty() && id.bytes().all(|b| b.is_ascii_digit()) && !candidates.contains_key(&id) {
-            id_objs.push(format!(r#"{{"id":{id}}}"#));
-            candidates.insert(id, item.clone());
+    let candidates = value["candidates"].as_array().ok_or(INVALID)?;
+    let include_release = value["include_release"].as_bool().unwrap_or(false);
+    let mut requested = Vec::new();
+    for candidate in candidates.iter().take(16) {
+        let id = numeric_id(candidate).ok_or(INVALID)?;
+        if !requested.iter().any(|&(seen, _)| seen == id) {
+            requested.push((id, candidate));
         }
     }
-    if id_objs.is_empty() {
+    if requested.is_empty() {
         return Ok(json!([]));
     }
-    let mut detail_payload = Map::new();
-    detail_payload.insert("c".into(), json!(format!("[{}]", id_objs.join(","))));
-    let result = call_weapi(fetch, "/api/v3/song/detail", detail_payload, cookie)?;
-    let songs = result
-        .get("songs")
-        .and_then(Value::as_array)
-        .map(|s| s.as_slice())
-        .unwrap_or(&[]);
-
-    let matched: Vec<&Value> = songs
-        .iter()
-        .filter(|s| candidates.contains_key(&value_as_id(s.get("id"))))
-        .collect();
-
-    let mut albums: HashMap<String, Option<Value>> = HashMap::new();
-    if include_release {
-        let mut seen = HashSet::new();
-        for song in &matched {
-            let aid = song_album(song)
-                .map(|a| value_as_id(a.get("id")))
-                .unwrap_or_default();
-            if !aid.is_empty() && aid.bytes().all(|b| b.is_ascii_digit()) && seen.insert(aid.clone()) {
-                match call_weapi(fetch, &format!("/api/v1/album/{aid}"), Map::new(), cookie) {
-                    Ok(resp) => {
-                        albums.insert(aid, resp.get("album").cloned());
-                    }
-                    Err(code) if code == "source_plugin_rate_limited" || code == "lyric_scan_paused" => {
-                        return Err(code);
-                    }
-                    Err(_) => {
-                        albums.insert(aid, None);
-                    }
-                }
-            }
-        }
+    let ids = requested.iter().map(|(id, _)| json!({"id": id})).collect();
+    let payload = json!({"c": Value::Array(ids).to_string()});
+    let result = post_weapi(fetch, "/api/v3/song/detail", payload, cookie)
+        .and_then(check_netease_response)?;
+    let mut songs = Vec::new();
+    for song in result["songs"].as_array().ok_or(INVALID)? {
+        songs.push((numeric_id(song).ok_or(INVALID)?, song));
     }
 
+    let mut albums = Map::new();
     let mut output = Vec::new();
-    for song in matched {
-        let id = value_as_id(song.get("id"));
+    for (id, candidate) in requested {
+        let Some(&(_, song)) = songs.iter().find(|(song_id, _)| *song_id == id) else {
+            continue;
+        };
+        let (title, artists) = title_and_artists(song)?;
         let album = song_album(song);
-        let aid = album.map(|a| value_as_id(a.get("id"))).unwrap_or_default();
-        if include_release && !aid.is_empty() {
-            match albums.get(&aid) {
-                Some(Some(_)) => {}
-                _ => continue,
-            }
-        }
-        let details = albums
-            .get(&aid)
-            .and_then(Option::as_ref)
-            .or(album);
-        let title = clean(song.get("name"));
-        let artists = song_artists(song);
-        let album_name = clean(details.and_then(|d| d.get("name")));
-        let mut fields = Map::new();
-        fields.insert("title".into(), json!(title));
-        fields.insert("artists".into(), json!(artists));
-        fields.insert("album".into(), json!(album_name));
-        if include_release {
-            if let Some(pub_ms) = value_as_i64(details.and_then(|d| d.get("publishTime"))) {
-                if let Some(date) = format_utc_date(pub_ms) {
-                    fields.insert("release_date".into(), json!(date));
+        let aid = numeric_id(album);
+        let details = if let Some(aid) = aid.filter(|_| include_release) {
+            match albums.entry(aid.to_string()) {
+                Entry::Occupied(entry) => entry.into_mut(),
+                Entry::Vacant(entry) => {
+                    let mut data =
+                        post_weapi(fetch, &format!("/api/v1/album/{aid}"), json!({}), cookie)
+                            .and_then(check_netease_response)?;
+                    let release = data["album"].take();
+                    if release.as_object().is_none_or(Map::is_empty)
+                        || (release.get("id").is_some() && numeric_id(&release) != Some(aid))
+                    {
+                        return Err(INVALID.into());
+                    }
+                    entry.insert(release)
                 }
             }
-        }
-        if let Some(no) = positive_int(song.get("no")) {
-            fields.insert("track_number".into(), json!(no));
-        }
-        if let Some(cd) = positive_int(song.get("cd")) {
-            fields.insert("disc_number".into(), json!(cd));
-        }
-        let cover_url = if include_release {
-            details
-                .and_then(|d| d.get("picUrl"))
-                .and_then(Value::as_str)
-                .filter(|s| !s.is_empty())
-                .map(|s| json!(s))
-                .unwrap_or(Value::Null)
         } else {
-            Value::Null
+            album
         };
-
-        let mut item = candidates
-            .get(&id)
-            .and_then(Value::as_object)
-            .cloned()
-            .unwrap_or_default();
-        item.insert("id".into(), json!(id));
-        item.insert("release_id".into(), json!(aid));
-        item.insert("title".into(), json!(title));
-        item.insert("artists".into(), json!(artists));
-        item.insert("duration_ms".into(), song_duration_ms(song));
-        item.insert("fields".into(), Value::Object(fields));
-        item.insert("cover_url".into(), cover_url);
-        item.insert(
-            "raw".into(),
-            json!({
-                "song": song,
-                "album": details.cloned().unwrap_or(Value::Null),
-            }),
-        );
-        output.push(Value::Object(item));
+        let mut album_name = name(details);
+        if album_name.is_empty() {
+            album_name = name(album);
+        }
+        let mut fields = json!({"title": title, "artists": artists});
+        if !album_name.is_empty() {
+            fields["album"] = json!(album_name);
+        }
+        if include_release {
+            if let Some(date) = [details, album, song]
+                .into_iter()
+                .find_map(|item| value_as_i64(item.get("publishTime")).and_then(release_date))
+            {
+                fields["release_date"] = json!(date);
+            }
+        }
+        if let Some(no) = positive(&song["no"]) {
+            fields["track_number"] = json!(no);
+        }
+        if let Some(cd) = positive(&song["cd"]) {
+            fields["disc_number"] = json!(cd);
+        }
+        let mut item = candidate.clone();
+        item["id"] = json!(id.to_string());
+        item["release_id"] = json!(aid.map(|n| n.to_string()).unwrap_or_default());
+        item["title"] = json!(title);
+        item["artists"] = json!(artists);
+        item["album"] = json!(album_name);
+        item["duration_ms"] = json!(duration_ms(song)
+            .or_else(|| value_as_i64(candidate.get("duration_ms")).filter(|&ms| ms > 0)));
+        item["source_url"] = json!(format!("{WEAPI_DOMAIN}/song?id={id}"));
+        item["fields"] = fields;
+        item["cover_url"] = json!(if include_release {
+            cover(details).or_else(|| cover(album))
+        } else {
+            None
+        });
+        item["raw"] = json!({"song": song, "album": details});
+        output.push(item);
     }
     Ok(Value::Array(output))
 }
 
-fn lyric_str(data: &Value, primary: &str, fallback: Option<&str>) -> String {
-    let pick = |key: &str| {
-        data.get(key)
-            .and_then(|v| v.get("lyric"))
-            .and_then(Value::as_str)
-            .unwrap_or("")
-    };
-    let first = pick(primary);
-    if !first.is_empty() {
-        return first.to_string();
+fn lyric_layer(data: &Value, key: &str) -> Result<String, String> {
+    let layer = &data[key];
+    if layer.is_null() {
+        return Ok(String::new());
     }
-    fallback.map(pick).unwrap_or("").to_string()
+    let text = layer["lyric"].as_str().ok_or(INVALID)?;
+    if key == "yrc" && text.contains('{') {
+        // YRC may start with JSON credits even when it has no timed words.
+        let lines = text
+            .trim_start_matches('\u{feff}')
+            .lines()
+            .filter(|line| !line.trim_start().starts_with('{'))
+            .collect::<Vec<_>>();
+        return Ok(lyric(&lines.join("\n")));
+    }
+    Ok(lyric(text))
 }
 
 pub fn handle_lyrics(fetch: FetchFn, value: &Value, cookie: &str) -> Result<Value, String> {
-    let id = value_as_id(value.get("id"));
-    if id.is_empty() || !id.bytes().all(|b| b.is_ascii_digit()) {
-        return Err("source_plugin_invalid_response".into());
-    }
+    let id = numeric_id(value).ok_or(INVALID)?;
     let mut payload = Map::new();
-    payload.insert("id".into(), json!(id));
+    payload.insert("id".into(), json!(id.to_string()));
     payload.insert("cp".into(), json!(false));
-    payload.insert("tv".into(), json!(0));
-    payload.insert("lv".into(), json!(0));
-    payload.insert("rv".into(), json!(0));
-    payload.insert("kv".into(), json!(0));
-    payload.insert("yv".into(), json!(0));
-    payload.insert("ytv".into(), json!(0));
-    payload.insert("yrv".into(), json!(0));
+    for key in ["tv", "lv", "rv", "kv", "yv", "ytv", "yrv"] {
+        payload.insert(key.into(), json!(0));
+    }
     let data = call_eapi(fetch, "/api/song/lyric/v1", payload, cookie)?;
-    let yrc = lyric_str(&data, "yrc", None);
-    let lrc = lyric_str(&data, "lrc", None);
-    let (format, original) = if !yrc.is_empty() {
-        ("yrc", yrc)
-    } else {
-        ("lrc", lrc)
-    };
-    if original.trim().is_empty() {
+    if data["nolyric"] == true || data["uncollected"] == true {
         return Ok(Value::Null);
     }
-    let translation = lyric_str(&data, "ytlrc", Some("tlyric"));
-    let romanization = lyric_str(&data, "yromalrc", Some("romalrc"));
+    if data["yrc"].is_null() && data["lrc"].is_null() {
+        return Err(INVALID.into());
+    }
+    let yrc = lyric_layer(&data, "yrc")?;
+    let is_yrc = yrc.lines().any(|line| {
+        line.trim_start()
+            .strip_prefix('[')
+            .and_then(|line| line.split_once(']'))
+            .is_some_and(|(timing, words)| {
+                timing.contains(',') && words.trim_start().starts_with('(')
+            })
+    });
+    let (format, original) = if is_yrc {
+        ("yrc", yrc)
+    } else {
+        let lrc = lyric_layer(&data, "lrc")?;
+        if lrc.is_empty() {
+            return if yrc.is_empty() {
+                Ok(Value::Null)
+            } else {
+                Err(INVALID.into())
+            };
+        }
+        ("lrc", lrc)
+    };
+    let companion = |word, line| {
+        let (preferred, fallback) = if is_yrc { (word, line) } else { (line, word) };
+        let text = lyric_layer(&data, preferred)?;
+        if text.is_empty() {
+            lyric_layer(&data, fallback)
+        } else {
+            Ok(text)
+        }
+    };
     Ok(json!({
         "format": format,
         "original": original,
-        "translation": translation,
-        "romanization": romanization,
+        "translation": companion("ytlrc", "tlyric")?,
+        "romanization": companion("yromalrc", "romalrc")?,
     }))
 }
 
@@ -493,14 +497,106 @@ mod tests {
     use super::*;
 
     #[test]
-    fn utc_date_conversion() {
-        assert_eq!(format_utc_date(1_704_067_200_000).as_deref(), Some("2024-01-01"));
-        assert_eq!(format_utc_date(0), None);
-        assert_eq!(format_utc_date(1_577_836_800_000).as_deref(), Some("2020-01-01"));
+    fn qr_session_keeps_raw_key_and_escapes_only_the_url() {
+        let start = auth_qr_start(
+            |method, url, headers, _, _| {
+                assert_eq!(method, "POST");
+                assert_eq!(url, "https://music.163.com/weapi/login/qrcode/unikey");
+                assert!(!headers["Cookie"].contains("MUSIC_U"));
+                Ok(HttpReply {
+                    status: 200,
+                    body: br#"{"code":200,"unikey":"test+/="}"#.to_vec(),
+                    ..Default::default()
+                })
+            },
+            &Value::Null,
+        )
+        .unwrap();
+        assert_eq!(
+            start["qr_url"],
+            "https://music.163.com/login?codekey=test%2B%2F%3D"
+        );
+        assert_eq!(start["session"], json!({"unikey":"test+/="}));
+        assert_eq!(start["expires_in"], 180);
+        assert_eq!(
+            auth_qr_poll(|_, _, _, _, _| unreachable!(), &json!({"session":{}})).unwrap_err(),
+            INVALID
+        );
     }
 
     #[test]
-    fn clean_strips_html() {
-        assert_eq!(clean(Some(&json!("  <b>林声</b>  "))), "林声");
+    fn qr_poll_only_returns_credentials_after_confirmation() {
+        let poll = |body: Value, headers: Value| {
+            qr_status(HttpReply {
+                status: 200,
+                body: body.to_string().into_bytes(),
+                headers,
+            })
+        };
+        let headers =
+            json!({"set-cookie":"MUSIC_U=fixture=; Path=/; HttpOnly; __csrf=test; Secure"});
+        for (code, status) in [(800, "expired"), (801, "waiting"), (802, "scanned")] {
+            assert_eq!(
+                poll(json!({"code":code,"message":"请登录"}), headers.clone()).unwrap(),
+                json!({"status":status})
+            );
+        }
+        assert_eq!(
+            poll(json!({"code":"803", "cookie":"MUSIC_U=old"}), headers).unwrap(),
+            json!({"status":"authorized", "secrets":{"cookie":"MUSIC_U=fixture=; __csrf=test"}})
+        );
+        assert_eq!(
+            poll(
+                json!({"code":803, "cookie":"MUSIC_U=fixture; NMTID=test; Path=/"}),
+                Value::Null
+            )
+            .unwrap(),
+            json!({"status":"authorized", "secrets":{"cookie":"MUSIC_U=fixture; NMTID=test"}})
+        );
+        assert_eq!(
+            poll(
+                json!({"code":803, "cookie":"MUSIC_U= ; __csrf=test"}),
+                Value::Null
+            )
+            .unwrap_err(),
+            AUTH
+        );
+        assert_eq!(
+            poll(json!({"code":-460}), Value::Null).unwrap_err(),
+            crate::sdk::LIMITED
+        );
+        assert_eq!(poll(json!({}), Value::Null).unwrap_err(), INVALID);
+    }
+
+    #[test]
+    fn release_date_observes_china_midnight() {
+        assert_eq!(
+            release_date(1_704_038_399_999).as_deref(),
+            Some("2023-12-31")
+        );
+        assert_eq!(
+            release_date(1_704_038_400_000).as_deref(),
+            Some("2024-01-01")
+        );
+        assert_eq!(
+            release_date(1_704_067_200_000).as_deref(),
+            Some("2024-01-01")
+        );
+        assert_eq!(release_date(0), None);
+        assert_eq!(release_date(i64::MAX), None);
+    }
+
+    #[test]
+    fn original_cover_keeps_unrelated_query_parameters() {
+        let album = json!({"picUrl":"//p1.music.126.net/cover.jpg?imageView&thumbnail=200y200&quality=80&token=abc%2Bdef"});
+        assert_eq!(
+            cover(&album).as_deref(),
+            Some("https://p1.music.126.net/cover.jpg?token=abc%2Bdef")
+        );
+        assert_eq!(
+            cover(&json!({"picUrl": "http://p1.music.126.net/a?param=50y50"})).as_deref(),
+            Some("https://p1.music.126.net/a")
+        );
+        assert_eq!(cover(&json!({"picUrl": "data:bad"})), None);
     }
 }

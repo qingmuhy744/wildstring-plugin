@@ -2,6 +2,7 @@ version: 2
 updates:
   - package-ecosystem: cargo
     directories:
+      - /sdk
       - /plugins/wasm/netease
       - /plugins/wasm/kugou
       - /plugins/wasm/qqmusic
