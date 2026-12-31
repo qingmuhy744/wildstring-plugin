@@ -1,15 +1,15 @@
 {
   "id": "kugou",
   "name": "酷狗音乐",
-  "version": "0.1.0",
+  "version": "0.1.1",
   "api_version": 3,
   "runtime": "wasm",
   "entrypoint": "plugin.wasm",
   "upstream": "https://github.com/MakcRe/KuGouMusicApi",
   "license": "GPL-3.0-only",
-  "capabilities": ["metadata", "lyrics"],
+  "capabilities": ["metadata", "lyrics", "qr_login"],
   "network": {
-    "allow_hosts": ["gateway.kugou.com", "lyrics.kugou.com"]
+    "allow_hosts": ["gateway.kugou.com", "lyrics.kugou.com", "login-user.kugou.com"]
   },
   "request_pacing": true,
   "settings": [

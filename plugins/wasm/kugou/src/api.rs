@@ -1,135 +1,80 @@
-use std::collections::{BTreeMap, HashMap};
+use std::collections::BTreeMap;
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use base64::engine::general_purpose::STANDARD as BASE64;
-use base64::Engine;
+use crate::sdk::{
+    check_business, clean, cookie_value, form_urlencode, https_cover, lrc_stamp, lyric,
+    parse_cookies, positive, release_date, response, text, value_as_i64, Engine, FetchFn,
+    HttpReply, AUTH, BASE64, INVALID, LIMITED, SEARCH_LIMIT, UPSTREAM,
+};
 use md5::{Digest, Md5};
-use serde_json::{json, Map, Value};
+use serde_json::{json, Value};
 
 const GATEWAY_DOMAIN: &str = "https://gateway.kugou.com";
 const LYRICS_DOMAIN: &str = "https://lyrics.kugou.com";
+const LOGIN_DOMAIN: &str = "https://login-user.kugou.com";
+const QR_PAGE: &str = "https://h5.kugou.com/apps/loginQRCode/html/index.html";
 const APPID: &str = "1005";
 const CLIENTVER: &str = "20489";
 const ANDROID_SIGN_SALT: &str = "OIlwieks28dk2k092lksi2UIkp";
+const WEB_SIGN_SALT: &str = "NVPh5oo715z5DIWAeQlhMDsWXXQV4hwt";
 const KRC_KEY: [u8; 16] = [
     64, 71, 97, 119, 94, 50, 116, 71, 81, 54, 49, 45, 206, 210, 110, 105,
 ];
 
-pub type FetchFn = fn(&str, &str, HashMap<String, String>, &[u8]) -> Result<HttpReply, String>;
-
-pub struct HttpReply {
-    pub status: u16,
-    pub body: Vec<u8>,
-}
-
-fn clean(value: Option<&Value>) -> String {
-    let raw = match value {
-        Some(Value::String(s)) => s.as_str(),
-        Some(Value::Number(n)) => return n.to_string(),
-        _ => return String::new(),
-    };
-    let mut out = String::with_capacity(raw.len());
-    let mut in_tag = false;
-    for ch in raw.chars() {
-        match ch {
-            '<' => in_tag = true,
-            '>' if in_tag => in_tag = false,
-            _ if !in_tag => out.push(ch),
-            _ => {}
-        }
-    }
-    out.trim().chars().take(1000).collect()
-}
-
-fn value_as_i64(value: Option<&Value>) -> Option<i64> {
-    match value {
-        Some(Value::Number(num)) => num.as_i64().or_else(|| num.as_f64().map(|f| f as i64)),
-        Some(Value::String(s)) => s.trim().parse::<i64>().ok(),
-        _ => None,
-    }
-}
-
-fn value_as_id(value: Option<&Value>) -> String {
-    match value {
-        Some(Value::String(s)) => s.trim().to_string(),
-        Some(Value::Number(n)) => n.to_string(),
-        _ => String::new(),
-    }
-}
-
-fn parse_cookies(raw: &str) -> HashMap<String, String> {
-    let mut map = HashMap::new();
-    for part in raw.split(';') {
-        if let Some((k, v)) = part.split_once('=') {
-            let key = k.trim();
-            if !key.is_empty() {
-                map.insert(key.to_string(), v.trim().to_string());
-            }
-        }
-    }
-    map
-}
-
-fn urlencode(s: &str) -> String {
-    let mut out = String::with_capacity(s.len());
-    for b in s.bytes() {
-        match b {
-            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'~' => {
-                out.push(b as char);
-            }
-            _ => {
-                const HEX: &[u8; 16] = b"0123456789ABCDEF";
-                out.push('%');
-                out.push(HEX[(b >> 4) as usize] as char);
-                out.push(HEX[(b & 0x0f) as usize] as char);
-            }
-        }
-    }
-    out
-}
-
-pub fn signature_android(params: &BTreeMap<String, String>, body: &str) -> String {
-    let mut buf = String::from(ANDROID_SIGN_SALT);
+fn signature(params: &BTreeMap<String, String>, body: &str, salt: &str) -> String {
+    let mut buf = String::from(salt);
     for (k, v) in params {
         buf.push_str(k);
         buf.push('=');
         buf.push_str(v);
     }
     buf.push_str(body);
-    buf.push_str(ANDROID_SIGN_SALT);
+    buf.push_str(salt);
     let mut hasher = Md5::new();
     hasher.update(buf.as_bytes());
     hex::encode(hasher.finalize())
 }
 
-pub fn decode_krc(encoded_base64: &str) -> Option<String> {
-    let raw = BASE64.decode(encoded_base64.trim().as_bytes()).ok()?;
-    if raw.len() <= 4 {
-        return None;
-    }
-    let decrypted: Vec<u8> = raw[4..]
-        .iter()
-        .enumerate()
-        .map(|(i, b)| b ^ KRC_KEY[i % KRC_KEY.len()])
-        .collect();
-    let inflated = miniz_oxide::inflate::decompress_to_vec_zlib(&decrypted).ok()?;
-    String::from_utf8(inflated).ok()
-}
-
-fn unix_seconds() -> String {
-    SystemTime::now()
+fn client_time(fetch: FetchFn, date: Option<&str>) -> Result<String, String> {
+    // wazero's default wall clock starts at 2022-01-01 for every invocation.
+    let now = SystemTime::now()
         .duration_since(UNIX_EPOCH)
-        .map(|d| d.as_secs().to_string())
-        .unwrap_or_else(|_| "0".into())
+        .unwrap_or_default()
+        .as_secs();
+    if now > 1_640_995_200 {
+        return Ok(now.to_string());
+    }
+    // The unsigned lyric search usually already supplied the server time.
+    let probe;
+    let date = match date {
+        Some(date) => date,
+        None => {
+            let headers = BTreeMap::from([("Cache-Control".into(), "no-cache".into())]);
+            probe = fetch("HEAD", GATEWAY_DOMAIN, headers, &[], false)?;
+            if probe.status == 429 {
+                return Err(LIMITED.into());
+            }
+            probe.header("date").ok_or(UPSTREAM)?
+        }
+    };
+    let time = httpdate::parse_http_date(date).map_err(|_| UPSTREAM)?;
+    Ok(time
+        .duration_since(UNIX_EPOCH)
+        .map_err(|_| UPSTREAM)?
+        .as_secs()
+        .to_string())
 }
 
-fn default_params(cookies: &HashMap<String, String>) -> (BTreeMap<String, String>, HashMap<String, String>) {
+fn default_params(
+    cookie: &str,
+    clienttime: String,
+) -> (BTreeMap<String, String>, BTreeMap<String, String>) {
+    let cookies = parse_cookies(cookie);
     let dfid = cookies.get("dfid").map(String::as_str).unwrap_or("-");
     let mid = cookies
         .get("KUGOU_API_MID")
         .map(String::as_str)
         .unwrap_or("0");
-    let clienttime = unix_seconds();
     let mut params = BTreeMap::new();
     params.insert("dfid".into(), dfid.into());
     params.insert("mid".into(), mid.into());
@@ -143,7 +88,7 @@ fn default_params(cookies: &HashMap<String, String>) -> (BTreeMap<String, String
     if let Some(uid) = cookies.get("userid").filter(|s| !s.is_empty() && *s != "0") {
         params.insert("userid".into(), uid.clone());
     }
-    let mut headers = HashMap::new();
+    let mut headers = BTreeMap::new();
     headers.insert("dfid".into(), dfid.into());
     headers.insert("clienttime".into(), clienttime);
     headers.insert("mid".into(), mid.into());
@@ -157,115 +102,197 @@ fn default_params(cookies: &HashMap<String, String>) -> (BTreeMap<String, String
 fn build_query(params: &BTreeMap<String, String>) -> String {
     params
         .iter()
-        .map(|(k, v)| format!("{}={}", urlencode(k), urlencode(v)))
+        .map(|(k, v)| format!("{}={}", form_urlencode(k), form_urlencode(v)))
         .collect::<Vec<_>>()
         .join("&")
 }
 
 fn check_response(reply: HttpReply) -> Result<Value, String> {
-    if reply.status == 429 {
-        return Err("source_plugin_rate_limited".into());
-    }
-    let body: Value =
-        serde_json::from_slice(&reply.body).map_err(|_| "source_plugin_invalid_response".to_string())?;
-    if !body.is_object() {
-        return Err("source_plugin_invalid_response".into());
-    }
-    if let Some(err_code) = value_as_i64(body.get("error_code")) {
-        if err_code != 0 {
-            return Err("source_plugin_auth_or_rejected".into());
-        }
-    }
-    if reply.status >= 400 {
-        return Err("source_plugin_auth_or_rejected".into());
-    }
+    let body = response(reply)?;
+    check_business(
+        &body,
+        &[
+            ("error_code", &[0]),
+            ("errcode", &[0]),
+            ("code", &[0, 200]),
+            ("status", &[1, 200]),
+        ],
+    )?;
     Ok(body)
 }
 
-fn request_kugou(
+fn signed_request(
     fetch: FetchFn,
-    base: &str,
-    path: &str,
-    method: &str,
+    endpoint: &str,
     mut params: BTreeMap<String, String>,
-    mut headers: HashMap<String, String>,
+    mut headers: BTreeMap<String, String>,
     body: &str,
-    sign: bool,
+    salt: &str,
 ) -> Result<Value, String> {
-    if sign {
-        let sig = signature_android(&params, body);
-        params.insert("signature".into(), sig);
-    }
-    if !body.is_empty() {
+    params.insert("signature".into(), signature(&params, body, salt));
+    let method = if body.is_empty() {
+        "GET"
+    } else {
         headers.insert("Content-Type".into(), "application/json".into());
+        "POST"
+    };
+    let url = format!("{endpoint}?{}", build_query(&params));
+    check_response(fetch(method, &url, headers, body.as_bytes(), false)?)
+}
+
+fn qr_request(fetch: FetchFn, qrcode: Option<&str>) -> Result<Value, String> {
+    let (mut params, headers) = default_params("", client_time(fetch, None)?);
+    params.insert("plat".into(), "4".into());
+    params.insert("srcappid".into(), "2919".into());
+    let path = if let Some(key) = qrcode {
+        params.insert("qrcode".into(), key.into());
+        // Keep the ten-character device label stable across stateless polls of this QR.
+        params.insert("dev".into(), hex::encode_upper(&Md5::digest(key)[..5]));
+        "get_userinfo_qrcode"
+    } else {
+        params.insert("appid".into(), "1001".into());
+        params.insert("type".into(), "1".into());
+        params.insert("qrcode_txt".into(), format!("{QR_PAGE}?appid={APPID}&"));
+        "qrcode"
+    };
+    signed_request(
+        fetch,
+        &format!("{LOGIN_DOMAIN}/v2/{path}"),
+        params,
+        headers,
+        "",
+        WEB_SIGN_SALT,
+    )
+}
+
+fn qr_key(data: &Value) -> Result<&str, &'static str> {
+    data["qrcode"]
+        .as_str()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .ok_or(INVALID)
+}
+
+pub fn auth_qr_start(fetch: FetchFn, _value: &Value) -> Result<Value, String> {
+    let result = qr_request(fetch, None)?;
+    let key = qr_key(&result["data"])?;
+    Ok(json!({
+        "qr_url": format!("{QR_PAGE}?qrcode={}", form_urlencode(key)),
+        "session": {"qrcode": key},
+        "expires_in": 180,
+        "hint": "请打开酷狗音乐手机 App 扫码确认登录",
+    }))
+}
+
+pub fn auth_qr_poll(fetch: FetchFn, value: &Value) -> Result<Value, String> {
+    let key = qr_key(&value["session"])?;
+    let result = qr_request(fetch, Some(key))?;
+    qr_status(&result["data"])
+}
+
+fn qr_status(data: &Value) -> Result<Value, String> {
+    match value_as_i64(data.get("status")) {
+        Some(0) => Ok(json!({"status": "expired"})),
+        Some(1) => Ok(json!({"status": "waiting"})),
+        Some(2) => Ok(json!({"status": "scanned"})),
+        Some(4) => {
+            let token = data["token"]
+                .as_str()
+                .filter(|s| cookie_value(s))
+                .ok_or(AUTH)?;
+            let userid = value_as_i64(data.get("userid"))
+                .filter(|&id| id > 0)
+                .ok_or(AUTH)?;
+            let mut result = json!({
+                "status": "authorized",
+                "secrets": {"cookie": format!("token={token}; userid={userid}")},
+            });
+            let nickname = clean(text(data, &["nickname"]));
+            if !nickname.is_empty() {
+                result["account"] = json!(nickname);
+            }
+            Ok(result)
+        }
+        _ => Err(INVALID.into()),
     }
-    let url = format!("{base}{path}?{}", build_query(&params));
-    check_response(fetch(method, &url, headers, body.as_bytes())?)
+}
+
+fn duration(song: &Value) -> Option<i64> {
+    value_as_i64(song.get("duration_ms"))
+        .filter(|&ms| ms > 0)
+        .or_else(|| {
+            value_as_i64(song.get("Duration").or_else(|| song.get("duration")))?
+                .checked_mul(1000)
+                .filter(|&ms| ms > 0)
+        })
 }
 
 pub fn handle_search(fetch: FetchFn, value: &Value, cookie: &str) -> Result<Value, String> {
-    let keyword = value.as_str().unwrap_or("").trim();
+    let keyword = value.as_str().ok_or(INVALID)?.trim();
     if keyword.is_empty() {
         return Ok(json!([]));
     }
-    let cookies = parse_cookies(cookie);
-    let (mut params, mut headers) = default_params(&cookies);
+    let (mut params, mut headers) = default_params(cookie, client_time(fetch, None)?);
     params.insert("keyword".into(), keyword.into());
     params.insert("page".into(), "1".into());
-    params.insert("pagesize".into(), "3".into());
+    params.insert("pagesize".into(), SEARCH_LIMIT.to_string());
     params.insert("platform".into(), "AndroidFilter".into());
     params.insert("iscorrection".into(), "1".into());
     params.insert("privilegefilter".into(), "0".into());
     params.insert("area_code".into(), "1".into());
     params.insert("dopicfull".into(), "1".into());
     headers.insert("x-router".into(), "complexsearch.kugou.com".into());
-    let result = request_kugou(fetch, GATEWAY_DOMAIN, "/v2/search/song", "GET", params, headers, "", true)?;
-    let data = result.get("data");
+    let result = signed_request(
+        fetch,
+        &format!("{GATEWAY_DOMAIN}/v2/search/song"),
+        params,
+        headers,
+        "",
+        ANDROID_SIGN_SALT,
+    )?;
+    let data = &result["data"];
     let songs = data
-        .and_then(|d| d.get("lists").or_else(|| d.get("info")))
+        .get("lists")
+        .or_else(|| data.get("info"))
         .and_then(Value::as_array)
-        .map(|s| s.as_slice())
-        .unwrap_or(&[]);
+        .ok_or(INVALID)?;
     let mut out = Vec::new();
-    for song in songs.iter().take(3) {
-        let id = [
-            "MixSongID",
-            "mixsongid",
-            "AlbumAudioID",
-            "album_audio_id",
-        ]
-        .iter()
-        .map(|k| value_as_id(song.get(*k)))
-        .find(|s| !s.is_empty())
-        .unwrap_or_default();
-        if id.is_empty() {
-            continue;
+    for song in songs.iter().take(SEARCH_LIMIT) {
+        let id = ["MixSongID", "mixsongid", "AlbumAudioID", "album_audio_id"]
+            .iter()
+            .find_map(|k| value_as_i64(song.get(*k)).filter(|id| *id > 0))
+            .ok_or(INVALID)?;
+        let release_id = value_as_i64(song.get("AlbumID").or_else(|| song.get("album_id")))
+            .filter(|&id| id > 0)
+            .map(|id| id.to_string())
+            .unwrap_or_default();
+        let file_hash = text(song, &["FileHash", "hash"]);
+        let title = clean(text(
+            song,
+            &["SongName", "songname", "FileName", "filename"],
+        ));
+        if title.is_empty() {
+            return Err(INVALID.into());
         }
-        let file_hash = song
-            .get("FileHash")
-            .or_else(|| song.get("hash"))
-            .and_then(Value::as_str)
-            .unwrap_or("");
-        let title = clean(song.get("SongName").or_else(|| song.get("FileName")));
-        let artists: Vec<String> = song
-            .get("SingerName")
-            .and_then(Value::as_str)
-            .unwrap_or("")
-            .split('、')
-            .map(|a| clean(Some(&json!(a))))
+        let mut artists: Vec<_> = song["Singers"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .map(|a| clean(text(a, &["name", "SingerName"])))
             .filter(|a| !a.is_empty())
             .collect();
-        let duration_ms = match value_as_i64(song.get("Duration").or_else(|| song.get("duration"))) {
-            Some(sec) if sec > 0 => json!(sec * 1000),
-            _ => Value::Null,
-        };
+        if artists.is_empty() {
+            artists = text(song, &["SingerName", "singername"])
+                .split('、')
+                .map(clean)
+                .filter(|a| !a.is_empty())
+                .collect();
+        }
         out.push(json!({
-            "id": id,
-            "title": title,
-            "artists": artists,
-            "album": clean(song.get("AlbumName")),
-            "duration_ms": duration_ms,
-            "release_id": value_as_id(song.get("AlbumID")),
+            "id": id.to_string(), "title": title, "artists": artists,
+            "album": clean(text(song, &["AlbumName", "album_name"])),
+            "duration_ms": duration(song),
+            "release_id": release_id,
             "source_url": format!("https://www.kugou.com/song/#hash={file_hash}"),
             "token": { "hash": file_hash },
         }));
@@ -274,146 +301,119 @@ pub fn handle_search(fetch: FetchFn, value: &Value, cookie: &str) -> Result<Valu
 }
 
 pub fn handle_metadata(fetch: FetchFn, value: &Value, cookie: &str) -> Result<Value, String> {
-    let candidates_arr = value
-        .get("candidates")
-        .and_then(Value::as_array)
-        .ok_or_else(|| "source_plugin_invalid_response".to_string())?;
-    let include_release = value
-        .get("include_release")
-        .and_then(Value::as_bool)
-        .unwrap_or(false);
-    let mut candidates: HashMap<String, Value> = HashMap::new();
+    let include_release = value["include_release"].as_bool().unwrap_or(false);
+    let mut candidates = BTreeMap::new();
     let mut resource = Vec::new();
-    for item in candidates_arr.iter().take(16) {
-        let id = value_as_id(item.get("id"));
-        if let Ok(num) = id.parse::<i64>() {
-            if !candidates.contains_key(&id) {
-                resource.push(json!({ "entity_id": num }));
-                candidates.insert(id, item.clone());
-            }
+    for item in value["candidates"]
+        .as_array()
+        .ok_or(INVALID)?
+        .iter()
+        .take(16)
+    {
+        let id = value_as_i64(item.get("id"))
+            .filter(|&id| id > 0)
+            .ok_or(INVALID)?;
+        if candidates.insert(id, item).is_none() {
+            resource.push(json!({ "entity_id": id }));
         }
     }
     if resource.is_empty() {
         return Ok(json!([]));
     }
-    let cookies = parse_cookies(cookie);
-    let (params, mut headers) = default_params(&cookies);
+    let (params, mut headers) = default_params(cookie, client_time(fetch, None)?);
     headers.insert("x-router".into(), "openapi.kugou.com".into());
     headers.insert("KG-TID".into(), "238".into());
-    let body = json!({
-        "data": resource,
-        "fields": "album_info,base,authors.base",
-    })
-    .to_string();
-    let result = request_kugou(fetch, GATEWAY_DOMAIN, "/kmr/v2/audio", "POST", params, headers, &body, true)?;
-    let records = result
-        .get("data")
-        .and_then(Value::as_array)
-        .map(|s| s.as_slice())
-        .unwrap_or(&[]);
+    let body = json!({"data": resource, "fields": "album_info,base,authors.base"}).to_string();
+    let result = signed_request(
+        fetch,
+        &format!("{GATEWAY_DOMAIN}/kmr/v2/audio"),
+        params,
+        headers,
+        &body,
+        ANDROID_SIGN_SALT,
+    )?;
+    let records = result["data"].as_array().ok_or(INVALID)?;
     let mut out = Vec::new();
     for record in records {
-        let base = record.get("base");
+        check_business(record, &[("error_code", &[0]), ("code", &[0, 200])])?;
+        let base = &record["base"];
         let id = [
             record.get("album_audio_id"),
             record.get("entity_id"),
-            base.and_then(|b| b.get("album_audio_id")),
-            base.and_then(|b| b.get("id")),
+            base.get("album_audio_id"),
+            base.get("id"),
         ]
         .into_iter()
-        .map(value_as_id)
-        .find(|s| !s.is_empty())
-        .unwrap_or_default();
-        let Some(candidate) = candidates.get(&id) else {
-            continue;
-        };
-        let album = record.get("album_info");
-        let artists: Vec<String> = record
-            .get("authors")
-            .and_then(Value::as_array)
-            .map(|items| {
-                items
-                    .iter()
-                    .map(|a| {
-                        let inner = a.get("base").unwrap_or(a);
-                        clean(inner.get("author_name").or_else(|| inner.get("name")))
-                    })
-                    .filter(|s| !s.is_empty())
-                    .collect()
-            })
-            .unwrap_or_default();
-        let cand_artists: Vec<String> = candidate
-            .get("artists")
-            .and_then(Value::as_array)
-            .map(|arr| arr.iter().map(|v| clean(Some(v))).collect())
-            .unwrap_or_default();
-        let final_artists = if artists.is_empty() { cand_artists } else { artists };
-        let title = {
-            let t = clean(base.and_then(|b| b.get("audio_name")));
-            if t.is_empty() { clean(candidate.get("title")) } else { t }
-        };
-        let album_name = {
-            let a = clean(album.and_then(|al| al.get("album_name")));
-            if a.is_empty() { clean(candidate.get("album")) } else { a }
-        };
-        let mut fields = Map::new();
-        fields.insert("title".into(), json!(title));
-        fields.insert("artists".into(), json!(final_artists));
-        fields.insert("album".into(), json!(album_name));
-        if include_release {
-            if let Some(date) = album.and_then(|al| al.get("publish_date")).and_then(Value::as_str) {
-                let d: String = date.chars().take(10).collect();
-                if !d.is_empty() {
-                    fields.insert("release_date".into(), json!(d));
-                }
+        .filter_map(value_as_i64)
+        .find(|id| candidates.contains_key(id))
+        .ok_or(INVALID)?;
+        let mut item = candidates[&id].clone();
+        let album = &record["album_info"];
+        let artists: Vec<_> = record["authors"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .map(|a| clean(text(a.get("base").unwrap_or(a), &["author_name", "name"])))
+            .filter(|a| !a.is_empty())
+            .collect();
+        if !artists.is_empty() {
+            item["artists"] = json!(artists);
+        }
+        for (key, raw) in [
+            ("title", text(base, &["audio_name"])),
+            ("album", text(album, &["album_name"])),
+        ] {
+            let name = clean(raw);
+            if !name.is_empty() {
+                item[key] = json!(name);
             }
         }
-        let duration_ms = match value_as_i64(base.and_then(|b| b.get("duration"))) {
-            Some(sec) if sec > 0 => json!(sec * 1000),
-            _ => candidate.get("duration_ms").cloned().unwrap_or(Value::Null),
-        };
-        let file_hash = candidate
-            .get("token")
-            .and_then(|t| t.get("hash"))
-            .and_then(Value::as_str)
-            .filter(|s| !s.is_empty())
-            .or_else(|| base.and_then(|b| b.get("hash")).and_then(Value::as_str))
-            .unwrap_or("");
-        let release_id = {
-            let r = value_as_id(album.and_then(|al| al.get("album_id")));
-            if r.is_empty() { value_as_id(candidate.get("release_id")) } else { r }
-        };
-        let cover_url = if include_release {
-            album
-                .and_then(|al| al.get("sizable_cover").or_else(|| al.get("cover")))
-                .and_then(Value::as_str)
-                .filter(|s| !s.is_empty())
-                .map(|s| json!(s.replace("{size}", "500")))
-                .unwrap_or(Value::Null)
-        } else {
-            Value::Null
-        };
-        let mut item = candidate.as_object().cloned().unwrap_or_default();
-        item.insert("release_id".into(), json!(release_id));
-        item.insert("title".into(), json!(title));
-        item.insert("artists".into(), json!(final_artists));
-        item.insert("duration_ms".into(), duration_ms);
-        item.insert("fields".into(), Value::Object(fields));
-        item.insert("token".into(), json!({ "hash": file_hash }));
-        item.insert("cover_url".into(), cover_url);
-        item.insert("raw".into(), record.clone());
-        out.push(Value::Object(item));
+        if text(&item, &["title"]).is_empty() {
+            return Err(INVALID.into());
+        }
+        let mut fields = json!({"title": item["title"], "artists": item["artists"]});
+        if !text(&item, &["album"]).is_empty() {
+            fields["album"] = item["album"].clone();
+        }
+        for key in ["disc_number", "track_number"] {
+            if let Some(n) = positive(&base[key]).or_else(|| positive(&album[key])) {
+                fields[key] = json!(n);
+            }
+        }
+        if let Some(release) = value_as_i64(album.get("album_id")).filter(|&id| id > 0) {
+            item["release_id"] = json!(release.to_string());
+        }
+        if let Some(ms) = duration(base) {
+            item["duration_ms"] = json!(ms);
+        }
+        if text(&item["token"], &["hash"]).is_empty() {
+            item["token"] = json!({"hash": text(base, &["hash"])});
+        }
+        item["cover_url"] = Value::Null;
+        if include_release {
+            if let Some(date) = release_date(text(album, &["publish_date"])) {
+                fields["release_date"] = json!(date);
+            }
+            let cover = ["sizable_cover", "cover"]
+                .into_iter()
+                .find_map(|key| https_cover(album[key].as_str()?));
+            item["cover_url"] = json!(cover.map(|url| url.replace("{size}", "800")));
+        }
+        item["fields"] = fields;
+        item["raw"] = record.clone();
+        out.push(item);
     }
     Ok(Value::Array(out))
 }
 
 pub fn handle_lyrics(fetch: FetchFn, value: &Value, cookie: &str) -> Result<Value, String> {
-    let title = clean(value.get("title"));
-    let artists: Vec<String> = value
-        .get("artists")
-        .and_then(Value::as_array)
-        .map(|arr| arr.iter().map(|v| clean(Some(v))).collect())
-        .unwrap_or_default();
+    let title = text(value, &["title"]);
+    let artists: Vec<_> = value["artists"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(Value::as_str)
+        .collect();
     let keyword = format!("{title} {}", artists.join(" ")).trim().to_string();
     let hash = value
         .get("token")
@@ -430,54 +430,128 @@ pub fn handle_lyrics(fetch: FetchFn, value: &Value, cookie: &str) -> Result<Valu
     search_params.insert("keyword".into(), keyword);
     search_params.insert("lrctxt".into(), "1".into());
     search_params.insert("man".into(), "yes".into());
-    let found = request_kugou(fetch, LYRICS_DOMAIN, "/v1/search", "GET", search_params, HashMap::new(), "", false)?;
+    let url = format!("{LYRICS_DOMAIN}/v1/search?{}", build_query(&search_params));
+    let reply = fetch("GET", &url, BTreeMap::new(), &[], false)?;
+    let date = reply.header("date").map(str::to_owned);
+    let found = check_response(reply)?;
     let candidates = found
         .get("candidates")
-        .or_else(|| found.get("data").and_then(|d| d.get("candidates")))
+        .or_else(|| found["data"].get("candidates"))
         .and_then(Value::as_array)
-        .map(|s| s.as_slice())
-        .unwrap_or(&[]);
-    let Some(choice) = candidates.first() else {
-        return Ok(Value::Null);
-    };
-    let lid = value_as_id(choice.get("id"));
-    let accesskey = choice
-        .get("accesskey")
-        .and_then(Value::as_str)
-        .unwrap_or("");
-    if lid.is_empty() || accesskey.is_empty() {
+        .ok_or(INVALID)?;
+    if candidates.is_empty() {
         return Ok(Value::Null);
     }
-    let cookies = parse_cookies(cookie);
-    let (mut dl_params, dl_headers) = default_params(&cookies);
+    let (lid, accesskey) = candidates
+        .iter()
+        .find_map(|c| {
+            let lid = match &c["id"] {
+                Value::String(s) => s.trim().to_owned(),
+                Value::Number(n) => n.to_string(),
+                _ => return None,
+            };
+            let key = text(c, &["accesskey"]);
+            (!lid.is_empty() && !key.is_empty()).then_some((lid, key))
+        })
+        .ok_or(INVALID)?;
+    let (mut dl_params, dl_headers) = default_params(cookie, client_time(fetch, date.as_deref())?);
     dl_params.insert("ver".into(), "1".into());
     dl_params.insert("client".into(), "android".into());
     dl_params.insert("id".into(), lid);
     dl_params.insert("accesskey".into(), accesskey.into());
     dl_params.insert("fmt".into(), "krc".into());
     dl_params.insert("charset".into(), "utf8".into());
-    let data = request_kugou(fetch, LYRICS_DOMAIN, "/download", "GET", dl_params, dl_headers, "", true)?;
-    let Some(content) = data.get("content").and_then(Value::as_str) else {
-        return Ok(Value::Null);
+    let data = signed_request(
+        fetch,
+        &format!("{LYRICS_DOMAIN}/download"),
+        dl_params,
+        dl_headers,
+        "",
+        ANDROID_SIGN_SALT,
+    )?;
+    let content = data["content"].as_str().ok_or(INVALID)?;
+    decode_lyrics(content)
+}
+
+// The host expects both auxiliary layers as LRC, timed to the original KRC lines.
+fn krc_layers(original: &str) -> (String, String) {
+    let language = original.lines().find_map(|line| {
+        let encoded = line.trim().strip_prefix("[language:")?.strip_suffix(']')?;
+        let bytes = BASE64.decode(encoded).ok()?;
+        serde_json::from_slice::<Value>(&bytes).ok()
+    });
+    let mut translation = String::new();
+    let mut romanization = String::new();
+    let Some(layers) = language.as_ref().and_then(|v| v["content"].as_array()) else {
+        return (translation, romanization);
     };
-    let contenttype = value_as_i64(data.get("contenttype")).unwrap_or(0);
-    let original = if contenttype != 0 {
-        BASE64
-            .decode(content.trim().as_bytes())
-            .ok()
-            .and_then(|b| String::from_utf8(b).ok())
-            .unwrap_or_default()
-    } else {
-        decode_krc(content).unwrap_or_default()
-    };
-    if original.trim().is_empty() {
+    let times: Vec<_> = original
+        .lines()
+        .filter_map(|line| {
+            let (start, _) = line.trim_start().strip_prefix('[')?.split_once(',')?;
+            Some(lrc_stamp(i64::from(start.parse::<u32>().ok()?)))
+        })
+        .collect();
+    for layer in layers {
+        let target = match value_as_i64(layer.get("type")) {
+            Some(0) => &mut romanization,
+            Some(1) => &mut translation,
+            _ => continue,
+        };
+        let Some(rows) = layer["lyricContent"].as_array() else {
+            continue;
+        };
+        if rows.len() != times.len() {
+            continue;
+        }
+        let mut lines = String::new();
+        for (row, stamp) in rows.iter().zip(&times) {
+            let Some(parts) = row.as_array() else {
+                continue;
+            };
+            let text: String = parts.iter().filter_map(Value::as_str).collect();
+            if !text.trim().is_empty() {
+                lines.push_str(stamp);
+                lines.push_str(text.trim());
+                lines.push('\n');
+            }
+        }
+        *target = lyric(&lines);
+    }
+    (translation, romanization)
+}
+
+fn decode_lyrics(content: &str) -> Result<Value, String> {
+    let mut raw = BASE64.decode(content.trim()).map_err(|_| INVALID)?;
+    // contenttype is not reliable. Use the container magic, or accept a UTF-8 fallback.
+    if raw.starts_with(b"krc1") {
+        for (i, b) in raw[4..].iter_mut().enumerate() {
+            *b ^= KRC_KEY[i % KRC_KEY.len()];
+        }
+        raw = miniz_oxide::inflate::decompress_to_vec_zlib_with_limit(&raw[4..], 1 << 20)
+            .map_err(|_| INVALID)?;
+    }
+    let text = std::str::from_utf8(&raw).map_err(|_| INVALID)?;
+    if text.trim().is_empty() || text.contains('\0') {
+        return Err(INVALID.into());
+    }
+    let original = lyric(text);
+    if original.is_empty() {
         return Ok(Value::Null);
     }
+    let krc = original
+        .lines()
+        .any(|line| line.contains("]<") && line.contains(','));
+    let (translation, romanization) = if krc {
+        krc_layers(&original)
+    } else {
+        Default::default()
+    };
     Ok(json!({
-        "format": if contenttype != 0 { "lrc" } else { "krc" },
+        "format": if krc { "krc" } else { "lrc" },
         "original": original,
-        "translation": "",
-        "romanization": "",
+        "translation": translation,
+        "romanization": romanization,
     }))
 }
 
@@ -494,15 +568,131 @@ mod tests {
             raw.push(b ^ KRC_KEY[i % KRC_KEY.len()]);
         }
         let encoded = BASE64.encode(&raw);
-        assert_eq!(decode_krc(&encoded).as_deref(), Some(plain));
+        let decoded = decode_lyrics(&encoded).unwrap();
+        assert_eq!(decoded["format"], "krc");
+        assert_eq!(decoded["original"], plain);
+        assert_eq!(decoded["translation"], "");
     }
 
     #[test]
-    fn android_signature_is_md5_hex() {
-        let mut params = BTreeMap::new();
-        params.insert("a".into(), "1".into());
-        params.insert("b".into(), "2".into());
-        let sig = signature_android(&params, "");
-        assert_eq!(sig.len(), 32);
+    fn embedded_layers_follow_shifted_lines() {
+        let data = json!({"content": [
+            {"type": 0, "lyricContent": [["pin ", "yin"], ["B"]]},
+            {"type": 1, "lyricContent": [["A &amp; B"], ["乙"]]}
+        ]});
+        let language = BASE64.encode(data.to_string());
+        let text = format!(
+            "[language:{language}]\n[offset:125]\n[1125,500]<0,500,0>A\n[2125,500]<0,500,0>B"
+        );
+        let result = decode_lyrics(&BASE64.encode(text)).unwrap();
+        assert_eq!(result["translation"], "[00:01.000]A & B\n[00:02.000]乙");
+        assert_eq!(result["romanization"], "[00:01.000]pin yin\n[00:02.000]B");
+    }
+
+    #[test]
+    fn broken_optional_layer_does_not_discard_original() {
+        for language in ["!?", "e30=", "eyJjb250ZW50IjpbXX0="] {
+            let text = format!("[language:{language}]\n[1000,500]<0,500,0>A");
+            let result = decode_lyrics(&BASE64.encode(&text)).unwrap();
+            assert_eq!(result["original"], text);
+            assert_eq!(result["translation"], "");
+            assert_eq!(result["romanization"], "");
+        }
+        for content in ["?", "a3JjMQ==", "/w=="] {
+            assert_eq!(decode_lyrics(content).unwrap_err(), INVALID);
+        }
+    }
+
+    #[test]
+    fn error_bodies_never_turn_into_songs() {
+        for (body, expected) in [
+            (json!({"code": -447}), LIMITED),
+            (json!({"error_code": "429"}), LIMITED),
+            (json!({"status": 0}), UPSTREAM),
+            (json!({"code": 405}), UPSTREAM),
+            (json!({"status": "bad"}), INVALID),
+            (json!({"code": 401}), crate::sdk::AUTH),
+        ] {
+            let reply = HttpReply {
+                status: 200,
+                body: body.to_string().into_bytes(),
+                ..Default::default()
+            };
+            assert_eq!(check_response(reply).unwrap_err(), expected);
+        }
+    }
+
+    #[test]
+    fn web_and_android_use_distinct_signatures() {
+        let params = BTreeMap::from([("b".into(), "2".into()), ("a".into(), "1".into())]);
+        assert_eq!(
+            signature(&params, "", ANDROID_SIGN_SALT),
+            "b97698f1a4fbf02b349ca851b5dce224"
+        );
+        assert_eq!(
+            signature(&params, "", WEB_SIGN_SALT),
+            "70ccbef64fdcc9271fe883d1d7f07395"
+        );
+    }
+
+    #[test]
+    fn qr_session_round_trips_the_unescaped_key() {
+        let start = auth_qr_start(
+            |_, url, _, _, _| {
+                assert!(url.starts_with("https://login-user.kugou.com/v2/qrcode?"));
+                Ok(HttpReply {
+                    status: 200,
+                    body: br#"{"status":1,"data":{"qrcode":"test+key="}}"#.to_vec(),
+                    ..Default::default()
+                })
+            },
+            &Value::Null,
+        )
+        .unwrap();
+        assert_eq!(start["session"]["qrcode"], "test+key=");
+        assert!(start["qr_url"]
+            .as_str()
+            .unwrap()
+            .ends_with("?qrcode=test%2Bkey%3D"));
+        let waiting = auth_qr_poll(
+            |_, url, _, _, _| {
+                assert!(url.contains("qrcode=test%2Bkey%3D"));
+                Ok(HttpReply {
+                    status: 200,
+                    body: br#"{"status":1,"data":{"status":1}}"#.to_vec(),
+                    ..Default::default()
+                })
+            },
+            &start,
+        )
+        .unwrap();
+        assert_eq!(waiting, json!({"status": "waiting"}));
+    }
+
+    #[test]
+    fn qr_credentials_require_confirmation() {
+        for (code, status) in [(0, "expired"), (1, "waiting"), (2, "scanned")] {
+            let data = json!({"status": code, "token": "unused", "userid": 12});
+            assert_eq!(qr_status(&data).unwrap(), json!({"status": status}));
+        }
+        let data = json!({"status": "4", "token": "test=", "userid": "12", "nickname": "甲"});
+        assert_eq!(
+            qr_status(&data).unwrap(),
+            json!({"status": "authorized", "account": "甲", "secrets": {"cookie": "token=test=; userid=12"}})
+        );
+        assert_eq!(qr_status(&json!({"status": 3})).unwrap_err(), INVALID);
+    }
+
+    #[test]
+    fn qr_rejects_missing_or_malformed_credentials() {
+        for data in [
+            json!({"status": 4, "userid": 12}),
+            json!({"status": 4, "token": "test"}),
+            json!({"status": 4, "token": "test", "userid": 0}),
+            json!({"status": 4, "token": "test; other=field", "userid": 12}),
+            json!({"status": 4, "token": "test\n", "userid": 12}),
+        ] {
+            assert_eq!(qr_status(&data).unwrap_err(), AUTH);
+        }
     }
 }

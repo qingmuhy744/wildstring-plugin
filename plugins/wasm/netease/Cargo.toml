@@ -1,6 +1,6 @@
 [package]
 name = "wildstring-netease-plugin"
-version = "0.1.0"
+version = "0.1.1"
 edition = "2021"
 license = "GPL-3.0-only"
 
@@ -12,15 +12,14 @@ path = "src/main.rs"
 
 [dependencies]
 aes = "0.8"
-base64 = "0.22"
 hex = "0.4"
 md-5 = "0.10"
 num-bigint = { version = "0.4", default-features = false }
-serde = { version = "1", features = ["derive"] }
 serde_json = "1"
+wildstring-plugin-sdk = { path = "../../../sdk" }
 
 [profile.release]
-opt-level = "s"
+opt-level = "z"
 lto = true
 codegen-units = 1
 strip = true

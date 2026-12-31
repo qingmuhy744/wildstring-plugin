@@ -1,7 +1,6 @@
+use crate::sdk::{form_urlencode, Engine, BASE64};
 use aes::cipher::{generic_array::GenericArray, BlockEncrypt, KeyInit};
 use aes::Aes128;
-use base64::engine::general_purpose::STANDARD as BASE64;
-use base64::Engine;
 use md5::{Digest, Md5};
 use num_bigint::BigUint;
 
@@ -29,7 +28,7 @@ fn pkcs7_pad(data: &[u8]) -> Vec<u8> {
 pub fn aes_128_ecb_encrypt(data: &[u8], key: &[u8; 16]) -> Vec<u8> {
     let cipher = Aes128::new(GenericArray::from_slice(key));
     let mut out = pkcs7_pad(data);
-    for chunk in out.chunks_exact_mut(16) {
+    for chunk in out.as_chunks_mut::<16>().0 {
         cipher.encrypt_block(GenericArray::from_mut_slice(chunk));
     }
     out
@@ -39,7 +38,7 @@ pub fn aes_128_cbc_encrypt(data: &[u8], key: &[u8; 16], iv: &[u8; 16]) -> Vec<u8
     let cipher = Aes128::new(GenericArray::from_slice(key));
     let mut out = pkcs7_pad(data);
     let mut prev = *iv;
-    for chunk in out.chunks_exact_mut(16) {
+    for chunk in out.as_chunks_mut::<16>().0 {
         for i in 0..16 {
             chunk[i] ^= prev[i];
         }
@@ -75,24 +74,6 @@ pub fn rsa_encrypt_raw(secret_key_reversed: &[u8]) -> String {
         out = padded;
     }
     hex::encode(out)
-}
-
-pub fn form_urlencode(s: &str) -> String {
-    let mut out = String::with_capacity(s.len());
-    for b in s.bytes() {
-        match b {
-            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'~' => {
-                out.push(b as char);
-            }
-            _ => {
-                const HEX: &[u8; 16] = b"0123456789ABCDEF";
-                out.push('%');
-                out.push(HEX[(b >> 4) as usize] as char);
-                out.push(HEX[(b & 0x0f) as usize] as char);
-            }
-        }
-    }
-    out
 }
 
 /// Encrypts a JSON body using Netease weapi (double AES-128-CBC + RSA-1024).
@@ -136,8 +117,10 @@ mod tests {
         let encoded = eapi_encode("/api/cloudsearch/pc", r#"{"s":"test","type":1}"#);
         assert!(encoded.starts_with("params="));
         let hex_str = &encoded["params=".len()..];
-        assert!(hex_str.len() % 32 == 0);
-        assert!(hex_str.bytes().all(|b| b.is_ascii_hexdigit() && !b.is_ascii_lowercase()));
+        assert!(hex_str.len().is_multiple_of(32));
+        assert!(hex_str
+            .bytes()
+            .all(|b| b.is_ascii_hexdigit() && !b.is_ascii_lowercase()));
     }
 
     #[test]

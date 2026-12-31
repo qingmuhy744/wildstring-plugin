@@ -1,24 +1,30 @@
-use std::collections::HashMap;
+use std::collections::BTreeMap;
 
-use base64::engine::general_purpose::STANDARD as BASE64;
-use base64::Engine;
 use serde_json::{json, Value};
 
+use crate::sdk::{
+    check_business, clean, lyric, positive, release_date, response, text, value_as_i64, Engine,
+    FetchFn, BASE64, INVALID, LIMITED, SEARCH_LIMIT,
+};
+
+mod auth;
+pub use auth::{auth_qr_poll, auth_qr_start};
+
 const MUSICU: &str = "https://u.y.qq.com/cgi-bin/musicu.fcg";
-const INVALID: &str = "source_plugin_invalid_response";
-const LIMITED: &str = "source_plugin_rate_limited";
-const REJECTED: &str = "source_plugin_auth_or_rejected";
 const BATCH_SIZE: usize = 20;
 
-pub type FetchFn = fn(&str, &str, HashMap<String, String>, &[u8]) -> Result<HttpReply, String>;
-
-pub struct HttpReply {
-    pub status: u16,
-    pub body: Vec<u8>,
+// Keep explicit misses in their numbered slots so the next track stays aligned.
+fn slot_data(mut slot: Value) -> Result<Option<Value>, String> {
+    check_business(&slot, &[("code", &[0, 404])])?;
+    if value_as_i64(slot.get("code")) == Some(404) {
+        return Ok(None);
+    }
+    if !slot["data"].is_object() {
+        return Err(INVALID.into());
+    }
+    Ok(Some(slot["data"].take()))
 }
 
-// musicu uses numbered slots. Keep missing or rejected slots in place so a partial
-// result cannot assign another song's metadata to a candidate.
 fn cgi(
     fetch: FetchFn,
     cookie: &str,
@@ -26,7 +32,7 @@ fn cgi(
     method: &str,
     params: &[Value],
 ) -> Result<Vec<Option<Value>>, String> {
-    let mut headers = HashMap::from([
+    let mut headers = BTreeMap::from([
         ("Content-Type".into(), "application/json".into()),
         ("Referer".into(), "https://y.qq.com/".into()),
     ]);
@@ -42,37 +48,25 @@ fn cgi(
             "module": module, "method": method, "param": param,
         });
     }
-    let reply = fetch("POST", MUSICU, headers, payload.to_string().as_bytes())?;
-    match reply.status {
-        429 => return Err(LIMITED.into()),
-        200..=299 => {}
-        _ => return Err(REJECTED.into()),
-    }
-    let mut body: serde_json::Map<String, Value> =
-        serde_json::from_slice(&reply.body).map_err(|_| INVALID)?;
-    let code = match body.get("code") {
-        Some(value) => value.as_i64().ok_or(INVALID)?,
-        None => 0,
-    };
-    if matches!(code, 429 | 2001)
-        || body.iter().any(|(name, item)| {
-            name.starts_with("req_") && matches!(item["code"].as_i64(), Some(429 | 2001))
-        })
+    let mut body = response(fetch(
+        "POST",
+        MUSICU,
+        headers,
+        payload.to_string().as_bytes(),
+        false,
+    )?)?;
+    let slots: Vec<_> = (0..params.len())
+        .map(|index| slot_data(body[format!("req_{index}")].take()))
+        .collect();
+    // The host must observe a cooldown even if another slot failed first.
+    if slots
+        .iter()
+        .any(|slot| slot.as_ref().is_err_and(|e| e == LIMITED))
     {
         return Err(LIMITED.into());
     }
-    if code != 0 {
-        return Err(REJECTED.into());
-    }
-    Ok((0..params.len())
-        .map(|index| {
-            let mut slot = body.remove(&format!("req_{index}"))?;
-            if slot.get("code").is_some_and(|code| code != 0) || !slot["data"].is_object() {
-                return None;
-            }
-            Some(slot["data"].take())
-        })
-        .collect())
+    check_business(&body, &[("code", &[0])])?;
+    slots.into_iter().collect()
 }
 
 fn id_param(value: &str, id_key: &str, mid_key: &str) -> Value {
@@ -82,89 +76,64 @@ fn id_param(value: &str, id_key: &str, mid_key: &str) -> Value {
     }
 }
 
-fn text<'a>(value: &'a Value, keys: &[&str]) -> &'a str {
-    keys.iter()
-        .find_map(|key| value[key].as_str().map(str::trim).filter(|s| !s.is_empty()))
-        .unwrap_or("")
-}
-
-fn clean(raw: &str) -> String {
-    let mut in_tag = false;
-    raw.chars()
-        .filter(|&c| match c {
-            '<' => {
-                in_tag = true;
-                false
-            }
-            '>' if in_tag => {
-                in_tag = false;
-                false
-            }
-            _ => !in_tag,
-        })
-        .take(1000)
-        .collect::<String>()
-        .trim()
-        .to_owned()
-}
-
-fn positive(value: &Value) -> Option<u32> {
-    let number = match value {
-        Value::Number(n) => u32::try_from(n.as_u64()?).ok()?,
-        Value::String(s) => s.trim().parse().ok()?,
-        _ => return None,
-    };
-    (1..=99999).contains(&number).then_some(number)
+fn artists(singers: &Value) -> Vec<String> {
+    let mut names = Vec::new();
+    for singer in singers.as_array().into_iter().flatten() {
+        let name = clean(text(singer, &["name", "singerName", "singer_name"]));
+        if !name.is_empty() && !names.contains(&name) {
+            names.push(name);
+        }
+    }
+    names
 }
 
 fn album_mid(song: &Value) -> &str {
     text(&song["album"], &["mid", "albumMid", "albumMID", "albummid"])
 }
 
-fn song_fields(song: &Value) -> Value {
-    let artists = song["singer"]
-        .as_array()
-        .into_iter()
-        .flatten()
-        .map(|singer| clean(text(singer, &["name", "singerName", "singer_name"])))
-        .filter(|s| !s.is_empty())
-        .collect::<Vec<_>>();
-    json!({
-        "title": clean(text(song, &["title", "name"])),
-        "artists": artists,
+fn song_fields(song: &Value) -> Result<Value, String> {
+    let title = clean(text(song, &["title", "name"]));
+    if title.is_empty() {
+        return Err(INVALID.into());
+    }
+    Ok(json!({
+        "title": title,
+        "artists": artists(&song["singer"]),
         "album": clean(text(&song["album"], &["name", "albumName"])),
-    })
+    }))
 }
 
 pub fn handle_search(fetch: FetchFn, value: &Value, cookie: &str) -> Result<Value, String> {
-    let query = value.as_str().unwrap_or("").trim();
+    let query = value.as_str().ok_or(INVALID)?.trim();
     if query.is_empty() {
         return Ok(json!([]));
     }
-    let data = cgi(
+    let Some(data) = cgi(
         fetch,
         cookie,
         "music.search.SearchCgiService",
         "DoSearchForQQMusicDesktop",
         &[json!({
-            "query": query, "search_type": 0, "num_per_page": 3, "page_num": 1,
+            "query": query, "search_type": 0, "num_per_page": SEARCH_LIMIT, "page_num": 1,
             "highlight": 0, "grp": 1,
         })],
     )?
     .pop()
-    .flatten()
-    .ok_or(INVALID)?;
+    .flatten() else {
+        return Ok(json!([]));
+    };
     let body = &data["body"];
     let songs = body["song"]["list"]
         .as_array()
-        .or_else(|| body["item_song"].as_array());
+        .or_else(|| body["item_song"].as_array())
+        .ok_or(INVALID)?;
     let mut output = Vec::new();
-    for song in songs.into_iter().flatten().take(3) {
+    for song in songs.iter().take(SEARCH_LIMIT) {
         let id = text(song, &["mid"]);
         if id.is_empty() {
-            continue;
+            return Err(INVALID.into());
         }
-        let mut candidate = song_fields(song);
+        let mut candidate = song_fields(song)?;
         candidate["id"] = json!(id);
         candidate["release_id"] = json!(album_mid(song));
         candidate["duration_ms"] = json!(positive(&song["interval"]).map(|s| s * 1000));
@@ -185,6 +154,7 @@ pub fn handle_metadata(fetch: FetchFn, value: &Value, cookie: &str) -> Result<Va
             .map(|candidate| {
                 let id = candidate["id"]
                     .as_str()
+                    .map(str::trim)
                     .filter(|s| !s.is_empty())
                     .ok_or(INVALID)?;
                 Ok(id_param(id, "song_id", "song_mid"))
@@ -199,22 +169,17 @@ pub fn handle_metadata(fetch: FetchFn, value: &Value, cookie: &str) -> Result<Va
         )?;
         for (candidate, result) in chunk.iter().zip(results) {
             let Some(mut data) = result else { continue };
-            if !data["track_info"].is_object() {
-                continue;
-            }
             let song = data["track_info"].take();
+            let fields = song_fields(&song)?;
             let mid = album_mid(&song).to_owned();
             if include_release && !mid.is_empty() && !mids.contains(&mid) {
                 mids.push(mid);
             }
-            tracks.push((candidate, song));
+            tracks.push((candidate, song, fields));
         }
     }
-    if !candidates.is_empty() && tracks.is_empty() {
-        return Err(INVALID.into());
-    }
 
-    let mut releases = HashMap::new();
+    let mut releases = serde_json::Map::new();
     for chunk in mids.chunks(BATCH_SIZE) {
         let params: Vec<_> = chunk
             .iter()
@@ -229,34 +194,51 @@ pub fn handle_metadata(fetch: FetchFn, value: &Value, cookie: &str) -> Result<Va
         )?;
         for (mid, result) in chunk.iter().zip(results) {
             let Some(data) = result else { continue };
-            if data["basicInfo"].is_object() {
-                releases.insert(mid.as_str(), json!({
+            if data["basicInfo"]
+                .as_object()
+                .is_none_or(|album| album.is_empty())
+            {
+                return Err(INVALID.into());
+            }
+            releases.insert(
+                mid.clone(),
+                json!({
                     "album": data["basicInfo"], "company": data["company"],
                     "singers": data["singer"]["singerList"].as_array().cloned().unwrap_or_default(),
-                }));
-            }
+                }),
+            );
         }
-    }
-    if !mids.is_empty() && releases.is_empty() {
-        return Err(INVALID.into());
     }
 
     let mut output = Vec::new();
-    for (candidate, song) in tracks {
+    for (candidate, song, mut fields) in tracks {
         let mid = album_mid(&song);
-        let details = releases.get(mid);
-        let mut fields = song_fields(&song);
+        let details = releases.get(mid).cloned().unwrap_or_else(|| json!({}));
         if include_release {
-            let album = details.map(|d| &d["album"]).unwrap_or(&song["album"]);
+            let album = &details["album"];
             let name = clean(text(album, &["name", "albumName"]));
             if !name.is_empty() {
                 fields["album"] = json!(name);
             }
-            let date = text(album, &["time_public", "publishDate", "publish_date"]);
-            if !date.is_empty() {
+            let album_artists = artists(&details["singers"]);
+            if !album_artists.is_empty() {
+                fields["album_artists"] = json!(album_artists);
+            }
+            if let Some(date) = [album, &song["album"], &song]
+                .into_iter()
+                .find_map(|source| {
+                    release_date(text(
+                        source,
+                        &["time_public", "publishDate", "publish_date"],
+                    ))
+                })
+            {
                 fields["release_date"] = json!(date);
             }
-            let genre = clean(text(album, &["genre"]));
+            let genre = clean(text(
+                details.get("album").unwrap_or(&song["album"]),
+                &["genre"],
+            ));
             if !genre.is_empty() {
                 fields["genres"] = json!([genre]);
             }
@@ -269,19 +251,25 @@ pub fn handle_metadata(fetch: FetchFn, value: &Value, cookie: &str) -> Result<Va
         let mut item = candidate.clone();
         item["title"] = fields["title"].clone();
         item["artists"] = fields["artists"].clone();
+        item["album"] = fields["album"].clone();
+        if fields["album"] == "" {
+            fields["album"] = Value::Null;
+        }
         item["fields"] = fields;
-        item["duration_ms"] = json!(positive(&song["interval"]).map(|s| s * 1000));
+        item["duration_ms"] = positive(&song["interval"])
+            .map(|seconds| json!(seconds * 1000))
+            .unwrap_or_else(|| candidate["duration_ms"].clone());
         item["release_id"] = json!(mid);
         item["cover_url"] = if include_release && !mid.is_empty() {
             json!(format!(
-                "https://y.gtimg.cn/music/photo_new/T002R500x500M000{mid}.jpg"
+                "https://y.gtimg.cn/music/photo_new/T002R800x800M000{mid}.jpg"
             ))
         } else {
             Value::Null
         };
-        let mut raw = json!({"album": details.cloned().unwrap_or_else(|| json!({}))});
-        raw["song"] = song;
-        item["raw"] = raw;
+        item["raw"] = json!({});
+        item["raw"]["album"] = details;
+        item["raw"]["song"] = song;
         output.push(item);
     }
     Ok(Value::Array(output))
@@ -289,32 +277,38 @@ pub fn handle_metadata(fetch: FetchFn, value: &Value, cookie: &str) -> Result<Va
 
 // The web endpoint may send plain UTF-8 or Base64 even with nobase64=1.
 // Never pass an opaque encrypted payload to the host as a line of text.
-fn lyric_text(value: &Value) -> String {
-    let raw = value.as_str().unwrap_or("").trim();
-    if raw.len() >= 16 && raw.bytes().all(|b| b.is_ascii_hexdigit()) {
-        return String::new();
+fn lyric_text(value: &Value) -> Result<String, String> {
+    let raw = match value {
+        Value::Null => return Ok(String::new()),
+        Value::String(s) => s.trim(),
+        _ => return Err(INVALID.into()),
+    };
+    let decoded = BASE64.decode(raw).ok();
+    let text = match decoded.as_deref().map(str::from_utf8) {
+        Some(Ok(s)) => s,
+        Some(Err(_)) if raw.ends_with('=') || raw.len() >= 16 => return Ok(String::new()),
+        _ => raw,
+    };
+    let text = text.trim_start_matches('\u{feff}').trim();
+    let text = if let Some((_, rest)) = text.split_once("LyricContent=\"") {
+        rest.split_once('"').ok_or(INVALID)?.0.trim()
+    } else if text.starts_with("<?xml") || text.starts_with("<QrcInfos") {
+        return Err(INVALID.into());
+    } else {
+        text
+    };
+    if (text.len() >= 16 && text.bytes().all(|b| b.is_ascii_hexdigit()))
+        || text.chars().any(|c| c.is_control() && !c.is_whitespace())
+    {
+        return Ok(String::new());
     }
-    let decoded = BASE64
-        .decode(raw)
-        .ok()
-        .and_then(|bytes| String::from_utf8(bytes).ok());
-    let text = decoded
-        .as_deref()
-        .unwrap_or(raw)
-        .trim_start_matches('\u{feff}');
-    if let Some((_, rest)) = text.split_once("LyricContent=\"") {
-        return rest
-            .split_once('"')
-            .map(|(s, _)| s.trim().to_owned())
-            .unwrap_or_default();
-    }
-    text.trim().to_owned()
+    Ok(lyric(text))
 }
 
 pub fn handle_lyrics(fetch: FetchFn, value: &Value, cookie: &str) -> Result<Value, String> {
     let id = text(value, &["id"]);
     if id.is_empty() {
-        return Ok(Value::Null);
+        return Err(INVALID.into());
     }
     let mut param = id_param(id, "songId", "songMid");
     param["songtype"] = json!(0);
@@ -324,7 +318,7 @@ pub fn handle_lyrics(fetch: FetchFn, value: &Value, cookie: &str) -> Result<Valu
     param["trans_t"] = json!(0);
     param["roma"] = json!(1);
     param["roma_t"] = json!(0);
-    let data = cgi(
+    let Some(data) = cgi(
         fetch,
         cookie,
         "music.musichallSong.PlayLyricInfo",
@@ -332,9 +326,22 @@ pub fn handle_lyrics(fetch: FetchFn, value: &Value, cookie: &str) -> Result<Valu
         &[param],
     )?
     .pop()
-    .flatten()
-    .ok_or(INVALID)?;
-    let original = lyric_text(&data["lyric"]);
+    .flatten() else {
+        return Ok(Value::Null);
+    };
+    let mut original = None;
+    for layer in ["qrc", "lyric", "lrc"]
+        .iter()
+        .filter_map(|key| data.get(key))
+    {
+        let text = lyric_text(layer)?;
+        let readable = !text.is_empty();
+        original = Some(text);
+        if readable {
+            break;
+        }
+    }
+    let original = original.ok_or(INVALID)?;
     if original.is_empty() {
         return Ok(Value::Null);
     }
@@ -342,25 +349,42 @@ pub fn handle_lyrics(fetch: FetchFn, value: &Value, cookie: &str) -> Result<Valu
         line.trim()
             .strip_prefix('[')
             .and_then(|s| s.split_once(']'))
-            .is_some_and(|(stamp, words)| stamp.contains(',') && words.contains('('))
+            .is_some_and(|(stamp, words)| {
+                stamp.split_once(',').is_some_and(|(start, duration)| {
+                    start.parse::<u32>().is_ok() && duration.parse::<u32>().is_ok()
+                }) && words.contains('(')
+            })
     });
     Ok(json!({
         "format": if qrc { "qrc" } else { "lrc" },
         "original": original,
-        "translation": lyric_text(&data["trans"]),
-        "romanization": lyric_text(&data["roma"]),
+        "translation": lyric_text(&data["trans"])?,
+        "romanization": lyric_text(&data["roma"])?,
     }))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::sdk::HttpReply;
+
+    #[test]
+    fn lyric_payloads_distinguish_plain_text_from_binary_data() {
+        assert_eq!(lyric_text(&json!("Test")).unwrap(), "Test");
+        for bytes in [vec![0xff; 16], vec![0; 16]] {
+            assert_eq!(lyric_text(&json!(BASE64.encode(bytes))).unwrap(), "");
+        }
+        assert_eq!(
+            lyric_text(&json!("<Lyric_1 LyricContent=\"unterminated")).unwrap_err(),
+            INVALID
+        );
+    }
 
     #[test]
     fn anonymous_metadata_restarts_slot_numbers_for_each_batch() {
         let candidates: Vec<_> = (1..=21).map(|id| json!({"id": id.to_string()})).collect();
         let output = handle_metadata(
-            |_, _, headers, body| {
+            |_, _, headers, body, _| {
                 assert!(!headers.contains_key("Cookie"));
                 let request: Value = serde_json::from_slice(body).unwrap();
                 let mut response = json!({"code": 0});
@@ -376,6 +400,7 @@ mod tests {
                 Ok(HttpReply {
                     status: 200,
                     body: response.to_string().into_bytes(),
+                    ..Default::default()
                 })
             },
             &json!({"candidates": candidates, "include_release": true}),
