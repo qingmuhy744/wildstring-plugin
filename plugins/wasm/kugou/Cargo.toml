@@ -14,7 +14,7 @@ path = "src/main.rs"
 hex = "0.4"
 httpdate = "1"
 md-5 = "0.10"
-miniz_oxide = "0.8"
+miniz_oxide = "0.9"
 serde_json = "1"
 wildstring-plugin-sdk = { path = "../../../sdk" }
 
